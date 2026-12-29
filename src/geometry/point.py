@@ -1,7 +1,7 @@
 """Pure Python + NumPy point primitives and heatmap truth generation."""
 
 from dataclasses import dataclass
-from typing import Iterable, Tuple
+from typing import Iterable, List, Sequence, Tuple
 
 import numpy as np
 
@@ -77,3 +77,78 @@ def extract_peak_coordinate(heatmap: np.ndarray) -> Tuple[float, float, float]:
     y_idx, x_idx = np.unravel_index(flat_idx, heatmap.shape)
     confidence = float(heatmap[y_idx, x_idx])
     return float(x_idx), float(y_idx), confidence
+
+
+def extract_multi_peaks(
+    heatmap: np.ndarray,
+    threshold: float = 0.3,
+    min_distance: int = 5,
+    max_peaks: int = 50,
+) -> List[Tuple[float, float, float]]:
+    """Extract multiple local-maximum (x, y, confidence) peaks via greedy NMS."""
+    if heatmap.ndim != 2:
+        raise ValueError(f"Expected 2D heatmap, got shape {heatmap.shape}")
+
+    h, w = heatmap.shape
+    ys, xs = np.where(heatmap >= threshold)
+    if len(xs) == 0:
+        return []
+
+    scores = heatmap[ys, xs]
+    order = np.argsort(-scores)
+    selected: List[Tuple[float, float, float]] = []
+    min_dist_sq = float(min_distance ** 2)
+
+    for idx in order:
+        x = float(xs[idx])
+        y = float(ys[idx])
+        conf = float(scores[idx])
+
+        # Local 3x3 maximum check
+        x0, x1 = max(0, int(x) - 1), min(w, int(x) + 2)
+        y0, y1 = max(0, int(y) - 1), min(h, int(y) + 2)
+        if conf < float(np.max(heatmap[y0:y1, x0:x1])):
+            continue
+
+        if any((x - sx) ** 2 + (y - sy) ** 2 < min_dist_sq for sx, sy, _ in selected):
+            continue
+
+        selected.append((x, y, conf))
+        if len(selected) >= max_peaks:
+            break
+
+    return selected
+
+
+def match_points_one_to_one(
+    gt_points: Sequence[Point2D],
+    pred_points: Sequence[Point2D],
+    tolerance_px: float = 2.0,
+) -> Tuple[List[Tuple[int, int, float]], List[int], List[int]]:
+    """Greedy one-to-one matching between GT and predicted points within tolerance_px.
+
+    Returns (matches, unmatched_gt_indices, unmatched_pred_indices) where each match
+    is (gt_idx, pred_idx, distance_px).
+    """
+    candidates: List[Tuple[float, int, int]] = []
+    for gi, gp in enumerate(gt_points):
+        for pi, pp in enumerate(pred_points):
+            dist = euclidean_distance(gp, pp)
+            if dist <= tolerance_px:
+                candidates.append((dist, gi, pi))
+
+    candidates.sort(key=lambda item: item[0])
+    used_gt = set()
+    used_pred = set()
+    matches: List[Tuple[int, int, float]] = []
+
+    for dist, gi, pi in candidates:
+        if gi in used_gt or pi in used_pred:
+            continue
+        used_gt.add(gi)
+        used_pred.add(pi)
+        matches.append((gi, pi, dist))
+
+    unmatched_gt = [i for i in range(len(gt_points)) if i not in used_gt]
+    unmatched_pred = [i for i in range(len(pred_points)) if i not in used_pred]
+    return matches, unmatched_gt, unmatched_pred

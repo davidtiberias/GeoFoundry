@@ -14,8 +14,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.data.dataset import GeoPointDataset
-from src.evaluation.metrics import evaluate_single_point_batch, summarize_stage_01_metrics
+from src.data.dataset import GeoPointDataset, collate_geopoint_batch
+from src.evaluation.metrics import (
+    evaluate_multi_point_batch,
+    evaluate_single_point_batch,
+    summarize_multi_point_metrics,
+    summarize_stage_01_metrics,
+)
 from src.evaluation.visualize import save_prediction_diagnostic
 from src.models.point_detector import PointDetector
 from src.training.checkpoint import load_checkpoint
@@ -33,21 +38,36 @@ def main() -> None:
     logger = get_logger("GeoEvaluator")
     cfg = load_config(args.config)
     exp_dir = Path(args.experiment)
-    ckpt_path = exp_dir / "checkpoints" / "best.pt"
+    ckpt_path = exp_dir / "checkpoints" / "best_model.pt"
     if not ckpt_path.exists():
-        raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
+        ckpt_path = exp_dir / "checkpoints" / "best.pt"
+    if not ckpt_path.exists():
+        raise FileNotFoundError(f"Checkpoint not found in {exp_dir / 'checkpoints'}")
 
     ds_cfg = cfg["dataset"]
     model_cfg = cfg["model"]
     eval_cfg = cfg["evaluation"]
     device = str(cfg["training"].get("device", "cpu"))
 
+    in_channels = int(model_cfg.get("in_channels", ds_cfg.get("resolution", {}).get("channels", 1)))
+    is_multi = str(ds_cfg.get("geometry", {}).get("type", "point")) == "point_collection"
+    min_peak_dist = int(eval_cfg.get("min_peak_distance", 5))
+
     split_dir = Path(ds_cfg["root_dir"]) / args.split
-    dataset = GeoPointDataset(split_dir, heatmap_sigma=float(model_cfg.get("heatmap_sigma", 2.5)))
-    loader = DataLoader(dataset, batch_size=int(cfg["training"]["batch_size"]), shuffle=False)
+    dataset = GeoPointDataset(
+        split_dir,
+        heatmap_sigma=float(model_cfg.get("heatmap_sigma", 2.5)),
+        in_channels=in_channels,
+    )
+    loader = DataLoader(
+        dataset,
+        batch_size=int(cfg["training"]["batch_size"]),
+        shuffle=False,
+        collate_fn=collate_geopoint_batch,
+    )
 
     model = PointDetector(
-        in_channels=int(model_cfg.get("in_channels", 1)),
+        in_channels=in_channels,
         base_channels=int(model_cfg.get("base_channels", 16)),
     )
     load_checkpoint(ckpt_path, model, device=device)
@@ -61,13 +81,25 @@ def main() -> None:
         for batch in loader:
             images = batch["image"].to(device)
             heatmaps = model(images).squeeze(1).cpu().numpy()
-            records = evaluate_single_point_batch(
-                pred_heatmaps=heatmaps,
-                gt_points=batch["gt_points"].numpy(),
-                sample_ids=batch["sample_id"],
-                confidence_threshold=float(eval_cfg.get("confidence_threshold", 0.3)),
-                tolerance_px=float(eval_cfg.get("tolerance_px", 2.0)),
-            )
+            gt_raw = batch["gt_points"]
+            gt_points = [g.numpy() for g in gt_raw] if isinstance(gt_raw, list) else gt_raw.numpy()
+            if is_multi:
+                records = evaluate_multi_point_batch(
+                    pred_heatmaps=heatmaps,
+                    gt_points_list=gt_points,
+                    sample_ids=batch["sample_id"],
+                    confidence_threshold=float(eval_cfg.get("confidence_threshold", 0.3)),
+                    tolerance_px=float(eval_cfg.get("tolerance_px", 2.0)),
+                    min_peak_distance=min_peak_dist,
+                )
+            else:
+                records = evaluate_single_point_batch(
+                    pred_heatmaps=heatmaps,
+                    gt_points=gt_points,
+                    sample_ids=batch["sample_id"],
+                    confidence_threshold=float(eval_cfg.get("confidence_threshold", 0.3)),
+                    tolerance_px=float(eval_cfg.get("tolerance_px", 2.0)),
+                )
             all_records.extend(records)
 
             for i, rec in enumerate(records):
@@ -82,7 +114,7 @@ def main() -> None:
                         )
                         diag_saved += 1
 
-    summary = summarize_stage_01_metrics(all_records)
+    summary = summarize_multi_point_metrics(all_records) if is_multi else summarize_stage_01_metrics(all_records)
     failures = [r for r in all_records if r["status"] == "FAILED"]
 
     eval_out = {"split": args.split, "summary": summary, "failures": failures[: int(eval_cfg.get("max_failure_cases", 50))]}

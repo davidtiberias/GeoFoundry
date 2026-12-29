@@ -5,11 +5,12 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Generated datasets & experiment artifacts (kept separate from source history)
+# Generated datasets, experiment artifacts, and approved model weights
 datasets/generated/
 datasets/validation/
 datasets/test/
 experiments/
+models/approved/*.pt
 
 # OS / IDE
 .DS_Store

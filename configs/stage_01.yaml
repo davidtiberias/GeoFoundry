@@ -6,7 +6,7 @@ experiment:
     A lightweight 4-layer CNN predicting a 128x128 spatial probability heatmap
     can localize a single randomized dot within 2.0 pixels on clean 128x128 images.
   seed: 12345
-  output_dir: experiments/stage_01/experiment_001
+  output_dir: experiments/stage_01/single_point/experiment_001
 
 dataset:
   name: single_point_v001

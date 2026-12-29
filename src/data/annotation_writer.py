@@ -13,23 +13,34 @@ def build_annotation(
     rendering_cfg: Dict[str, Any],
 ) -> Dict[str, Any]:
     """Create the universal schema ground-truth annotation dictionary."""
+    annotated_points = []
+    for pt, rad, col in zip(spec.points, spec.point_radii, spec.foreground_values):
+        entry = pt.to_dict()
+        entry["radius"] = round(float(rad), 4)
+        entry["color"] = list(col) if isinstance(col, (list, tuple)) else [int(col), int(col), int(col)]
+        annotated_points.append(entry)
+
     return {
         "sample_id": spec.sample_id,
         "stage": spec.stage,
         "image": relative_image_path,
         "image_width": spec.width,
         "image_height": spec.height,
+        "image_channels": spec.channels,
         "geometry": {
             "type": spec.geometry_type,
-            "points": [pt.to_dict() for pt in spec.points],
+            "points": annotated_points,
             "edges": [],
             "curves": [],
         },
         "rendering": {
             "resolution": [spec.width, spec.height],
+            "channels": spec.channels,
             "point_radii": [float(r) for r in spec.point_radii],
-            "foreground_values": [int(v) for v in spec.foreground_values],
-            "background": spec.background_value,
+            "foreground_values": [list(v) if isinstance(v, (list, tuple)) else int(v) for v in spec.foreground_values],
+            "background": list(spec.background_value)
+            if isinstance(spec.background_value, (list, tuple))
+            else spec.background_value,
             "supersampling": int(rendering_cfg.get("supersampling", 1)),
         },
         "seed": spec.seed,

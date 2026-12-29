@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 
 import numpy as np
 from PIL import Image
@@ -13,11 +13,12 @@ from src.geometry.point import Point2D, generate_gaussian_heatmap
 
 
 class GeoPointDataset(Dataset):
-    """Loads grayscale raster images and generates Gaussian target heatmaps on the fly."""
+    """Loads grayscale or RGB raster images and generates Gaussian target heatmaps."""
 
-    def __init__(self, split_dir: Path, heatmap_sigma: float = 2.5) -> None:
+    def __init__(self, split_dir: Path, heatmap_sigma: float = 2.5, in_channels: int = 1) -> None:
         self.split_dir = Path(split_dir)
         self.heatmap_sigma = float(heatmap_sigma)
+        self.in_channels = int(in_channels)
 
         manifest_path = self.split_dir / "manifest.json"
         if not manifest_path.exists():
@@ -37,21 +38,22 @@ class GeoPointDataset(Dataset):
         ann_path = self.split_dir / entry["annotation"]
 
         with Image.open(img_path) as img:
-            img_arr = np.asarray(img.convert("L"), dtype=np.float32) / 255.0
+            if self.in_channels == 3:
+                arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0  # (H, W, 3)
+                img_tensor = torch.from_numpy(1.0 - arr).permute(2, 0, 1)       # (3, H, W)
+            else:
+                arr = np.asarray(img.convert("L"), dtype=np.float32) / 255.0    # (H, W)
+                img_tensor = torch.from_numpy(1.0 - arr).unsqueeze(0)           # (1, H, W)
 
         with ann_path.open("r", encoding="utf-8") as f:
             ann = json.load(f)
 
         width = int(ann["image_width"])
         height = int(ann["image_height"])
-        points = [Point2D(x=p["x"], y=p["y"], id=p["id"]) for p in ann["geometry"]["points"]]
+        points = [Point2D(x=p["x"], y=p["y"], id=idx_i) for idx_i, p in enumerate(ann["geometry"]["points"])]
         heatmap = generate_gaussian_heatmap(points, width=width, height=height, sigma=self.heatmap_sigma)
 
-        # Invert intensity so dark dots on white background become high-activation features [0, 1]
-        # while also keeping raw normalized image available if needed.
-        img_tensor = torch.from_numpy(1.0 - img_arr).unsqueeze(0)  # (1, H, W)
-        target_tensor = torch.from_numpy(heatmap).unsqueeze(0)     # (1, H, W)
-
+        target_tensor = torch.from_numpy(heatmap).unsqueeze(0)  # (1, H, W)
         gt_coords = torch.tensor([[pt.x, pt.y] for pt in points], dtype=torch.float32)
         return {
             "sample_id": entry["sample_id"],
@@ -59,3 +61,13 @@ class GeoPointDataset(Dataset):
             "target_heatmap": target_tensor,
             "gt_points": gt_coords,
         }
+
+
+def collate_geopoint_batch(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Collate variable-length gt_points alongside fixed-size image/heatmap tensors."""
+    return {
+        "sample_id": [item["sample_id"] for item in batch],
+        "image": torch.stack([item["image"] for item in batch], dim=0),
+        "target_heatmap": torch.stack([item["target_heatmap"] for item in batch], dim=0),
+        "gt_points": [item["gt_points"] for item in batch],
+    }

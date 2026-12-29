@@ -1,4 +1,4 @@
-"""Validation loop computing loss and Stage 01 point localization metrics."""
+"""Validation loop computing loss and Stage 01 / 01B point localization metrics."""
 
 from typing import Any, Dict, List
 
@@ -6,7 +6,12 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from src.evaluation.metrics import evaluate_single_point_batch, summarize_stage_01_metrics
+from src.evaluation.metrics import (
+    evaluate_multi_point_batch,
+    evaluate_single_point_batch,
+    summarize_multi_point_metrics,
+    summarize_stage_01_metrics,
+)
 
 
 @torch.no_grad()
@@ -17,6 +22,8 @@ def validate_epoch(
     device: str,
     confidence_threshold: float = 0.3,
     tolerance_px: float = 2.0,
+    multi_point: bool = False,
+    min_peak_distance: int = 5,
 ) -> Dict[str, Any]:
     """Run validation over a DataLoader and return aggregated metrics + sample records."""
     model.eval()
@@ -27,7 +34,8 @@ def validate_epoch(
     for batch in loader:
         images = batch["image"].to(device)
         targets = batch["target_heatmap"].to(device)
-        gt_points = batch["gt_points"].numpy()
+        gt_raw = batch["gt_points"]
+        gt_points = [g.numpy() for g in gt_raw] if isinstance(gt_raw, list) else gt_raw.numpy()
         sample_ids = batch["sample_id"]
 
         preds = model(images)
@@ -35,15 +43,26 @@ def validate_epoch(
         total_loss += float(loss.item())
         num_batches += 1
 
-        batch_records = evaluate_single_point_batch(
-            pred_heatmaps=preds.squeeze(1).cpu().numpy(),
-            gt_points=gt_points,
-            sample_ids=sample_ids,
-            confidence_threshold=confidence_threshold,
-            tolerance_px=tolerance_px,
-        )
+        heatmaps_np = preds.squeeze(1).cpu().numpy()
+        if multi_point:
+            batch_records = evaluate_multi_point_batch(
+                pred_heatmaps=heatmaps_np,
+                gt_points_list=gt_points,
+                sample_ids=sample_ids,
+                confidence_threshold=confidence_threshold,
+                tolerance_px=tolerance_px,
+                min_peak_distance=min_peak_distance,
+            )
+        else:
+            batch_records = evaluate_single_point_batch(
+                pred_heatmaps=heatmaps_np,
+                gt_points=gt_points,
+                sample_ids=sample_ids,
+                confidence_threshold=confidence_threshold,
+                tolerance_px=tolerance_px,
+            )
         records.extend(batch_records)
 
-    summary = summarize_stage_01_metrics(records)
+    summary = summarize_multi_point_metrics(records) if multi_point else summarize_stage_01_metrics(records)
     summary["val_loss"] = total_loss / max(1, num_batches)
     return {"summary": summary, "records": records}
