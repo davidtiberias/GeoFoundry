@@ -1,4 +1,4 @@
-"""Explicit, inspectable PyTorch training loop with immutable experiment artifacts."""
+"""Explicit, inspectable PyTorch training loop with top-K checkpoints and interrupt/resume."""
 
 import csv
 import json
@@ -11,7 +11,11 @@ from torch.utils.data import DataLoader
 
 from src.data.dataset import GeoPointDataset, collate_geopoint_batch
 from src.models.point_detector import PointDetector
-from src.training.checkpoint import save_checkpoint
+from src.training.checkpoint import (
+    load_training_checkpoint,
+    save_checkpoint,
+    update_top_k_checkpoints,
+)
 from src.training.losses import HeatmapMSELoss
 from src.training.validation import validate_epoch
 from src.utils.config import save_config
@@ -48,8 +52,24 @@ def _clear_control_command(control_path: Path) -> None:
         pass
 
 
-def train_stage_01(config: Dict[str, Any]) -> Dict[str, Any]:
-    """Execute a complete Stage 01 training experiment and preserve all artifacts."""
+def _load_existing_metrics(metrics_path: Path) -> List[Dict[str, Any]]:
+    if not metrics_path.exists():
+        return []
+    rows: List[Dict[str, Any]] = []
+    try:
+        with metrics_path.open("r", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                rows.append(row)
+    except OSError:
+        return []
+    return rows
+
+
+def train_stage_01(
+    config: Dict[str, Any],
+    resume_from: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Execute or resume a Stage 01 / 01B training experiment with top-K checkpoints."""
     exp_cfg = config["experiment"]
     ds_cfg = config["dataset"]
     model_cfg = config["model"]
@@ -57,7 +77,9 @@ def train_stage_01(config: Dict[str, Any]) -> Dict[str, Any]:
     eval_cfg = config["evaluation"]
 
     exp_dir = Path(exp_cfg["output_dir"])
+    ckpt_dir = exp_dir / "checkpoints"
     exp_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
     logger = get_logger("GeoTrainer", log_file=exp_dir / "train.log")
 
     seed = int(exp_cfg["seed"])
@@ -104,6 +126,7 @@ def train_stage_01(config: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     epochs = int(train_cfg["epochs"])
+    keep_best_k = max(1, int(train_cfg.get("keep_best_k", 3)))
     conf_thresh = float(eval_cfg.get("confidence_threshold", 0.3))
     tol_px = float(eval_cfg.get("tolerance_px", 2.0))
 
@@ -112,18 +135,50 @@ def train_stage_01(config: Dict[str, Any]) -> Dict[str, Any]:
     metrics_path = metrics_dir / "metrics.csv"
     status_path = exp_dir / "status.json"
     control_path = exp_dir / "control.json"
+
+    start_epoch = 1
+    last_completed_epoch = 0
     best_val_err = float("inf")
+    global_step = 0
+    prev_elapsed_sec = 0.0
     history: List[Dict[str, Any]] = []
+    resumed = False
+
+    if resume_from is not None:
+        resume_path = Path(resume_from)
+        if resume_path.exists():
+            ckpt = load_training_checkpoint(resume_path, model=model, optimizer=optimizer, device=device)
+            last_completed_epoch = int(ckpt.get("epoch", 0))
+            start_epoch = last_completed_epoch + 1
+            global_step = int(ckpt.get("global_step", last_completed_epoch * max(1, len(train_loader))))
+            best_val_err = float(ckpt.get("best_val_err", float("inf")))
+            prev_elapsed_sec = float(ckpt.get("elapsed_sec", 0.0))
+            history = _load_existing_metrics(metrics_path)
+            resumed = True
+            logger.info(
+                "Resumed from %s at epoch %d/%d (step=%d, best_val_err=%.4fpx)",
+                resume_path,
+                start_epoch,
+                epochs,
+                global_step,
+                best_val_err if best_val_err < float("inf") else -1.0,
+            )
+        else:
+            logger.warning("Resume checkpoint %s not found; starting fresh.", resume_path)
+
     start_time = time.time()
     total_steps = epochs * max(1, len(train_loader))
-    global_step = 0
     stop_requested = False
     last_train_loss: Optional[float] = None
     last_val_loss: Optional[float] = None
 
+    def _elapsed() -> float:
+        return prev_elapsed_sec + (time.time() - start_time)
+
     def _emit_status(state: str, epoch_idx: int) -> None:
-        elapsed = time.time() - start_time
-        eta = (elapsed / global_step) * (total_steps - global_step) if global_step > 0 else None
+        elapsed = _elapsed()
+        remaining = max(0, total_steps - global_step)
+        eta = (elapsed / global_step) * remaining if global_step > 0 else None
         _write_json_atomic(
             status_path,
             {
@@ -140,147 +195,204 @@ def train_stage_01(config: Dict[str, Any]) -> Dict[str, Any]:
                 "train_loss": last_train_loss,
                 "val_loss": last_val_loss,
                 "best_val_score": None if best_val_err == float("inf") else round(best_val_err, 4),
+                "keep_best_k": keep_best_k,
                 "device": device,
                 "updated_at": time.time(),
             },
         )
 
-    _emit_status("running", 0)
+    def _save_last(epoch_completed: int, metrics_payload: Dict[str, Any]) -> None:
+        save_checkpoint(
+            model,
+            optimizer,
+            epoch_completed,
+            metrics_payload,
+            ckpt_dir / "last_checkpoint.pt",
+            extra={
+                "global_step": global_step,
+                "best_val_err": best_val_err,
+                "elapsed_sec": _elapsed(),
+            },
+        )
 
-    with metrics_path.open("w", newline="", encoding="utf-8") as csv_file:
-        fieldnames = [
-            "epoch",
-            "learning_rate",
-            "train_loss",
-            "val_loss",
-            "mean_localization_error_px",
-            "precision",
-            "recall",
-            "pass_rate",
-        ]
-        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
-        writer.writeheader()
+    _emit_status("running", last_completed_epoch)
 
-        for epoch in range(1, epochs + 1):
-            model.train()
-            running_loss = 0.0
-            batches = 0
+    fieldnames = [
+        "epoch",
+        "learning_rate",
+        "train_loss",
+        "val_loss",
+        "mean_localization_error_px",
+        "precision",
+        "recall",
+        "pass_rate",
+    ]
+    append_mode = resumed and metrics_path.exists() and metrics_path.stat().st_size > 0
+    file_mode = "a" if append_mode else "w"
 
-            for batch in train_loader:
-                cmd = _read_control_command(control_path)
-                if cmd == "pause":
-                    _emit_status("paused", epoch)
-                    while _read_control_command(control_path) == "pause":
-                        time.sleep(0.5)
+    try:
+        with metrics_path.open(file_mode, newline="", encoding="utf-8") as csv_file:
+            writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+            if not append_mode:
+                writer.writeheader()
+
+            for epoch in range(start_epoch, epochs + 1):
+                model.train()
+                running_loss = 0.0
+                batches = 0
+
+                for batch in train_loader:
                     cmd = _read_control_command(control_path)
-                    if cmd == "resume":
+                    if cmd == "pause":
+                        _emit_status("paused", last_completed_epoch)
+                        while _read_control_command(control_path) == "pause":
+                            time.sleep(0.5)
+                        cmd = _read_control_command(control_path)
+                        if cmd == "resume":
+                            _clear_control_command(control_path)
+                        _emit_status("running", epoch)
+                    if cmd == "save_checkpoint":
                         _clear_control_command(control_path)
-                    _emit_status("running", epoch)
-                if cmd == "save_checkpoint":
-                    _clear_control_command(control_path)
-                    save_checkpoint(
-                        model,
-                        optimizer,
-                        epoch,
-                        {"epoch": epoch, "step": global_step, "train_loss": last_train_loss},
-                        exp_dir / "checkpoints" / "manual.pt",
+                        _save_last(
+                            last_completed_epoch,
+                            {"epoch": last_completed_epoch, "step": global_step, "train_loss": last_train_loss},
+                        )
+                    if cmd == "stop":
+                        _clear_control_command(control_path)
+                        stop_requested = True
+                        break
+
+                    images = batch["image"].to(device)
+                    targets = batch["target_heatmap"].to(device)
+
+                    optimizer.zero_grad()
+                    preds = model(images)
+                    loss = criterion(preds, targets)
+                    loss.backward()
+                    optimizer.step()
+
+                    loss_val = float(loss.item())
+                    running_loss += loss_val
+                    batches += 1
+                    global_step += 1
+                    last_train_loss = round(loss_val, 6)
+
+                    if global_step % 10 == 0 or batches == len(train_loader):
+                        _emit_status("running", epoch)
+
+                if stop_requested:
+                    _save_last(
+                        last_completed_epoch,
+                        {"epoch": last_completed_epoch, "step": global_step, "train_loss": last_train_loss},
                     )
-                if cmd == "stop":
-                    _clear_control_command(control_path)
-                    stop_requested = True
+                    _emit_status("stopped", last_completed_epoch)
+                    logger.info("Training stopped cleanly at completed epoch %d.", last_completed_epoch)
                     break
 
-                images = batch["image"].to(device)
-                targets = batch["target_heatmap"].to(device)
-
-                optimizer.zero_grad()
-                preds = model(images)
-                loss = criterion(preds, targets)
-                loss.backward()
-                optimizer.step()
-
-                loss_val = float(loss.item())
-                running_loss += loss_val
-                batches += 1
-                global_step += 1
-                last_train_loss = round(loss_val, 6)
-
-                if global_step % 10 == 0 or batches == len(train_loader):
-                    _emit_status("running", epoch)
-
-            if stop_requested:
-                save_checkpoint(
-                    model,
-                    optimizer,
-                    epoch,
-                    {"epoch": epoch, "step": global_step, "train_loss": last_train_loss},
-                    exp_dir / "checkpoints" / "last_checkpoint.pt",
+                train_loss = running_loss / max(1, batches)
+                last_train_loss = round(train_loss, 6)
+                val_out = validate_epoch(
+                    model=model,
+                    loader=val_loader,
+                    criterion=criterion,
+                    device=device,
+                    confidence_threshold=conf_thresh,
+                    tolerance_px=tol_px,
+                    multi_point=is_multi,
+                    min_peak_distance=min_peak_dist,
                 )
-                _emit_status("stopped", epoch)
-                break
+                summary = val_out["summary"]
+                last_val_loss = round(summary["val_loss"], 6)
+                val_err = float(summary["mean_localization_error_px"])
 
-            train_loss = running_loss / max(1, batches)
-            last_train_loss = round(train_loss, 6)
-            val_out = validate_epoch(
-                model=model,
-                loader=val_loader,
-                criterion=criterion,
-                device=device,
-                confidence_threshold=conf_thresh,
-                tolerance_px=tol_px,
-                multi_point=is_multi,
-                min_peak_distance=min_peak_dist,
-            )
-            summary = val_out["summary"]
-            last_val_loss = round(summary["val_loss"], 6)
+                row = {
+                    "epoch": epoch,
+                    "learning_rate": float(optimizer.param_groups[0]["lr"]),
+                    "train_loss": last_train_loss,
+                    "val_loss": last_val_loss,
+                    "mean_localization_error_px": round(val_err, 4),
+                    "precision": round(summary["precision"], 4),
+                    "recall": round(summary["recall"], 4),
+                    "pass_rate": round(summary["pass_rate"], 4),
+                }
+                writer.writerow(row)
+                csv_file.flush()
+                history.append(row)
+                last_completed_epoch = epoch
 
-            row = {
-                "epoch": epoch,
-                "learning_rate": float(optimizer.param_groups[0]["lr"]),
-                "train_loss": last_train_loss,
-                "val_loss": last_val_loss,
-                "mean_localization_error_px": round(summary["mean_localization_error_px"], 4),
-                "precision": round(summary["precision"], 4),
-                "recall": round(summary["recall"], 4),
-                "pass_rate": round(summary["pass_rate"], 4),
-            }
-            writer.writerow(row)
-            csv_file.flush()
-            history.append(row)
+                if val_err < best_val_err:
+                    best_val_err = val_err
 
-            logger.info(
-                "Epoch %d/%d | train_loss=%.6f val_loss=%.6f loc_err=%.3fpx pass_rate=%.3f",
-                epoch,
-                epochs,
-                row["train_loss"],
-                row["val_loss"],
-                row["mean_localization_error_px"],
-                row["pass_rate"],
-            )
+                extra_meta = {
+                    "global_step": global_step,
+                    "best_val_err": best_val_err,
+                    "elapsed_sec": _elapsed(),
+                }
+                # Always save latest state every epoch for seamless interrupt/resume
+                _save_last(epoch, row)
+                # Retain only the top-K best epoch checkpoints (and mirror #1 to best_model.pt)
+                kept = update_top_k_checkpoints(
+                    ckpt_dir=ckpt_dir,
+                    model=model,
+                    optimizer=optimizer,
+                    epoch=epoch,
+                    score=val_err,
+                    metrics=row,
+                    keep_k=keep_best_k,
+                    extra=extra_meta,
+                    lower_is_better=True,
+                )
 
-            save_checkpoint(model, optimizer, epoch, row, exp_dir / "checkpoints" / "last_checkpoint.pt")
-            if summary["mean_localization_error_px"] < best_val_err:
-                best_val_err = summary["mean_localization_error_px"]
-                save_checkpoint(model, optimizer, epoch, row, exp_dir / "checkpoints" / "best_model.pt")
-            save_every = int(train_cfg.get("save_every_epochs", 0))
-            if save_every > 0 and epoch % save_every == 0:
-                save_checkpoint(model, optimizer, epoch, row, exp_dir / "checkpoints" / f"epoch_{epoch:03d}.pt")
+                save_every = int(train_cfg.get("save_every_epochs", 0))
+                if save_every > 0 and epoch % save_every == 0:
+                    save_checkpoint(model, optimizer, epoch, row, ckpt_dir / f"epoch_{epoch:03d}.pt", extra=extra_meta)
 
-            _write_json_atomic(exp_dir / "val_predictions.json", {"epoch": epoch, "records": val_out["records"]})
-            _emit_status("running", epoch)
+                logger.info(
+                    "Epoch %d/%d | train_loss=%.6f val_loss=%.6f loc_err=%.3fpx pass_rate=%.3f | top_%d=%s",
+                    epoch,
+                    epochs,
+                    row["train_loss"],
+                    row["val_loss"],
+                    row["mean_localization_error_px"],
+                    row["pass_rate"],
+                    keep_best_k,
+                    [e["epoch"] for e in kept],
+                )
+
+                _write_json_atomic(exp_dir / "val_predictions.json", {"epoch": epoch, "records": val_out["records"]})
+                _emit_status("running", epoch)
+    except KeyboardInterrupt:
+        stop_requested = True
+        _save_last(
+            last_completed_epoch,
+            {"epoch": last_completed_epoch, "step": global_step, "train_loss": last_train_loss},
+        )
+        _emit_status("stopped", last_completed_epoch)
+        logger.info("Training interrupted (KeyboardInterrupt); saved last_checkpoint.pt at epoch %d.", last_completed_epoch)
 
     if not stop_requested:
-        _emit_status("completed", epochs)
+        _emit_status("completed", max(last_completed_epoch, epochs))
+
+    leaderboard_path = ckpt_dir / "best_checkpoints.json"
+    best_list = []
+    if leaderboard_path.exists():
+        try:
+            with leaderboard_path.open("r", encoding="utf-8") as f:
+                best_list = json.load(f).get("best_checkpoints", [])
+        except (OSError, json.JSONDecodeError):
+            best_list = []
 
     report = {
         "experiment_id": exp_cfg["id"],
         "stage": exp_cfg["stage"],
         "hypothesis": exp_cfg.get("hypothesis", ""),
+        "status": "stopped" if stop_requested else "completed",
         "best_val_localization_error_px": best_val_err,
+        "keep_best_k": keep_best_k,
+        "best_checkpoints": best_list,
         "final_epoch": history[-1] if history else {},
     }
-    with (exp_dir / "report.json").open("w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2)
+    _write_json_atomic(exp_dir / "report.json", report)
 
     for handler in list(logger.handlers):
         if hasattr(handler, "close"):

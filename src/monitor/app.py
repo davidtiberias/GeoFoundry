@@ -301,6 +301,15 @@ class TrainingMonitorApp:
 
     def _on_cmd(self, command: str) -> None:
         exp_dir = Path(self.exp_dir_var.get())
+        if command == "resume":
+            current_status = str(self.reader.read_status().get("status", "idle")).lower()
+            last_ckpt = exp_dir / "checkpoints" / "last_checkpoint.pt"
+            if current_status in ("stopped", "idle") and last_ckpt.exists():
+                cfg_path = Path(self.config_path_var.get())
+                if cfg_path.exists():
+                    self.controller.start_training(cfg_path, resume=True)
+                    self.overview_vars["status"].set("resuming...")
+                    return
         self.controller.send_command(exp_dir, command)
 
     def _on_load_checkpoint(self) -> None:

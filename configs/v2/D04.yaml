@@ -1,0 +1,61 @@
+schema_version: "2.0"
+
+collection:
+  name: geofoundry_v2_001
+  root_dir: datasets/generated/geofoundry_v2_001
+  config_id: D04
+  milestone: M02
+
+resolution:
+  width: 128
+  height: 128
+  channels: 3
+
+splits:
+  training: { count: 2800, seed_base: 1400000 }
+  validation: { count: 600, seed_base: 1420000 }
+  testing: { count: 600, seed_base: 1440000 }
+
+geometry:
+  points:
+    enabled: false
+  lines:
+    enabled: true
+    count: { min: 2, max: 10 }
+    length: { min: 12.0, max: 55.0 }
+    thickness: { min: 1.0, max: 3.0 }
+    orientation: arbitrary
+    cap_style: round
+    position_zone: random
+    margin: 8
+    subpixel: true
+  curves:
+    enabled: false
+  relationships:
+    allowed: [independent]
+    minimum_separation: 6.0
+    near_gap_range: [2.0, 6.0]
+    contact_tolerance: 0.5
+    max_placement_attempts: 800
+
+rendering:
+  background: { type: solid, color: [255, 255, 255] }
+  antialiasing: true
+  supersampling: 4
+  points_appearance:
+    color_mode: black
+    values: [[0, 0, 0]]
+    opacity: { min: 1.0, max: 1.0 }
+    min_contrast: 40
+  lines_appearance:
+    color_mode: black
+    values: [[0, 0, 0]]
+    opacity: { min: 1.0, max: 1.0 }
+    min_contrast: 40
+
+degradation:
+  enabled: false
+  blur_sigma: 0.0
+  noise_std: 0.0
+  jpeg_quality: null
+  fade_factor: 1.0

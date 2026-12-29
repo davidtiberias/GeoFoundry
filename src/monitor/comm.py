@@ -129,7 +129,7 @@ class TrainingController:
     def __init__(self, project_root: Path) -> None:
         self.project_root = Path(project_root)
 
-    def start_training(self, config_path: Path) -> subprocess.Popen:
+    def start_training(self, config_path: Path, resume: bool = False) -> subprocess.Popen:
         """Launch scripts/train.py in an independent process that survives GUI close."""
         kwargs: Dict[str, Any] = {
             "cwd": str(self.project_root),
@@ -139,10 +139,10 @@ class TrainingController:
         else:
             kwargs["start_new_session"] = True
 
-        return subprocess.Popen(
-            [sys.executable, "scripts/train.py", "--config", str(config_path)],
-            **kwargs,
-        )
+        cmd = [sys.executable, "scripts/train.py", "--config", str(config_path)]
+        if resume:
+            cmd.append("--resume")
+        return subprocess.Popen(cmd, **kwargs)
 
     @staticmethod
     def send_command(exp_dir: Path, command: str) -> None:
