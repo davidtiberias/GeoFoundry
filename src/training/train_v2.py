@@ -1,14 +1,18 @@
-"""Multi-head training loop for GeoMind (shared encoder + point_head + line_head)."""
+"""Multi-head training loop for GeoMind (shared encoder + point_head + line_head).
+
+Supports single v2 configs (D01-D08) AND joint multi-dataset replay (ALL_D01_D08)
+using per-sample active_heads loss masking so point-only, line-only, and mixed
+samples never erase each other's heads.
+"""
 
 import csv
-import json
 import os
 from pathlib import Path
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import ConcatDataset, DataLoader, Dataset
 
 from src.data.v2_dataset import GeoV2Dataset, collate_geov2_batch
 from src.evaluation.line_metrics import evaluate_line_mask_batch, summarize_line_metrics
@@ -19,7 +23,6 @@ from src.training.checkpoint import (
     save_checkpoint,
     update_top_k_checkpoints,
 )
-from src.training.losses import HeatmapMSELoss
 from src.training.train import (
     _clear_control_command,
     _load_existing_metrics,
@@ -57,11 +60,75 @@ def _load_transfer_weights_flexible(
     return {"source_epoch": ckpt.get("epoch", "?"), "loaded_tensors": len(loaded), "total_tensors": len(dst_state)}
 
 
+def _masked_multihead_loss(
+    preds: Dict[str, torch.Tensor],
+    gt_pt_hm: torch.Tensor,
+    gt_ln_m: torch.Tensor,
+    gt_ep_hm: torch.Tensor,
+    active_heads_batch: List[List[str]],
+    supervise_points: bool,
+    supervise_lines: bool,
+    device: str,
+) -> Tuple[torch.Tensor, float, float]:
+    """Compute per-sample MSE loss masked strictly by each sample's active_heads."""
+    bsz = gt_pt_hm.shape[0]
+    pt_mask = torch.tensor(
+        [1.0 if (supervise_points and "point" in ah) else 0.0 for ah in active_heads_batch],
+        dtype=torch.float32,
+        device=device,
+    ).view(bsz, 1, 1, 1)
+    ln_mask = torch.tensor(
+        [1.0 if (supervise_lines and "line" in ah) else 0.0 for ah in active_heads_batch],
+        dtype=torch.float32,
+        device=device,
+    ).view(bsz, 1, 1, 1)
+
+    total_loss = torch.tensor(0.0, device=device)
+    pt_loss_val = 0.0
+    ln_loss_val = 0.0
+
+    pt_denom = float(pt_mask.sum().item())
+    if pt_denom > 0.0:
+        per_sample_pt = ((preds["point_heatmap"] - gt_pt_hm) ** 2).mean(dim=(1, 2, 3), keepdim=True)
+        pt_loss = (per_sample_pt * pt_mask).sum() / pt_denom
+        total_loss = total_loss + pt_loss
+        pt_loss_val = float(pt_loss.item())
+
+    ln_denom = float(ln_mask.sum().item())
+    if ln_denom > 0.0:
+        per_sample_lm = ((preds["line_mask"] - gt_ln_m) ** 2).mean(dim=(1, 2, 3), keepdim=True)
+        per_sample_ep = ((preds["endpoint_heatmap"] - gt_ep_hm) ** 2).mean(dim=(1, 2, 3), keepdim=True)
+        ln_loss = ((per_sample_lm + 0.5 * per_sample_ep) * ln_mask).sum() / ln_denom
+        total_loss = total_loss + ln_loss
+        ln_loss_val = float(ln_loss.item())
+
+    return total_loss, pt_loss_val, ln_loss_val
+
+
+def _build_split_dataset(
+    ds_cfg: Dict[str, Any],
+    split_name: str,
+    in_channels: int,
+    sigma: float,
+) -> Dataset:
+    roots = ds_cfg.get("dataset_roots")
+    if roots:
+        parts = []
+        for r in roots:
+            split_dir = Path(r) / split_name
+            if (split_dir / "manifest.json").exists():
+                parts.append(GeoV2Dataset(split_dir, in_channels=in_channels, point_sigma=sigma))
+        if not parts:
+            raise FileNotFoundError(f"No valid '{split_name}' splits found in dataset_roots: {roots}")
+        return ConcatDataset(parts) if len(parts) > 1 else parts[0]
+
+    return GeoV2Dataset(Path(ds_cfg["root_dir"]) / split_name, in_channels=in_channels, point_sigma=sigma)
+
+
 @torch.no_grad()
 def _validate_multihead(
     model: MultiHeadGeoDetector,
     loader: DataLoader,
-    criterion: HeatmapMSELoss,
     device: str,
     conf_thresh: float,
     tol_px: float,
@@ -82,39 +149,50 @@ def _validate_multihead(
         gt_pt_hm = batch["point_heatmap"].to(device)
         gt_ln_m = batch["line_mask"].to(device)
         gt_ep_hm = batch["endpoint_heatmap"].to(device)
+        active_heads_batch = batch["active_heads"]
 
         preds = model(images)
-        loss = torch.tensor(0.0, device=device)
-        if supervise_points:
-            pt_loss = criterion(preds["point_heatmap"], gt_pt_hm)
-            total_pt_loss += float(pt_loss.item())
-            loss = loss + pt_loss
-        if supervise_lines:
-            ln_loss = criterion(preds["line_mask"], gt_ln_m) + 0.5 * criterion(preds["endpoint_heatmap"], gt_ep_hm)
-            total_ln_loss += float(ln_loss.item())
-            loss = loss + ln_loss
-
+        loss, pt_lv, ln_lv = _masked_multihead_loss(
+            preds=preds,
+            gt_pt_hm=gt_pt_hm,
+            gt_ln_m=gt_ln_m,
+            gt_ep_hm=gt_ep_hm,
+            active_heads_batch=active_heads_batch,
+            supervise_points=supervise_points,
+            supervise_lines=supervise_lines,
+            device=device,
+        )
         total_loss += float(loss.item())
+        total_pt_loss += pt_lv
+        total_ln_loss += ln_lv
         batches += 1
 
-        if supervise_points:
-            gt_pts_list = [g.numpy() for g in batch["gt_points"]]
+        pt_idxs = [i for i, ah in enumerate(active_heads_batch) if supervise_points and "point" in ah]
+        if pt_idxs:
+            pt_hms = preds["point_heatmap"].squeeze(1).cpu().numpy()[pt_idxs]
+            gt_pts_sub = [batch["gt_points"][i].numpy() for i in pt_idxs]
+            sids_sub = [batch["sample_id"][i] for i in pt_idxs]
             pt_records.extend(
                 evaluate_multi_point_batch(
-                    pred_heatmaps=preds["point_heatmap"].squeeze(1).cpu().numpy(),
-                    gt_points_list=gt_pts_list,
-                    sample_ids=batch["sample_id"],
+                    pred_heatmaps=pt_hms,
+                    gt_points_list=gt_pts_sub,
+                    sample_ids=sids_sub,
                     confidence_threshold=conf_thresh,
                     tolerance_px=tol_px,
                     min_peak_distance=min_peak_dist,
                 )
             )
-        if supervise_lines:
+
+        ln_idxs = [i for i, ah in enumerate(active_heads_batch) if supervise_lines and "line" in ah]
+        if ln_idxs:
+            ln_preds = preds["line_mask"].squeeze(1).cpu().numpy()[ln_idxs]
+            ln_tgts = gt_ln_m.squeeze(1).cpu().numpy()[ln_idxs]
+            sids_sub = [batch["sample_id"][i] for i in ln_idxs]
             ln_records.extend(
                 evaluate_line_mask_batch(
-                    pred_masks=preds["line_mask"].squeeze(1).cpu().numpy(),
-                    target_masks=gt_ln_m.squeeze(1).cpu().numpy(),
-                    sample_ids=batch["sample_id"],
+                    pred_masks=ln_preds,
+                    target_masks=ln_tgts,
+                    sample_ids=sids_sub,
                 )
             )
 
@@ -122,12 +200,12 @@ def _validate_multihead(
     ln_sum = summarize_line_metrics(ln_records) if ln_records else {}
     denom = max(1, batches)
 
-    if supervise_points and supervise_lines:
+    if pt_records and ln_records:
         precision = 0.5 * (pt_sum.get("precision", 0.0) + ln_sum.get("mean_iou", 0.0))
         recall = 0.5 * (pt_sum.get("recall", 0.0) + ln_sum.get("mean_dice", 0.0))
         pass_rate = 0.5 * (pt_sum.get("pass_rate", 0.0) + ln_sum.get("pass_rate", 0.0))
         loc_err = float(pt_sum.get("mean_localization_error_px", 0.0))
-    elif supervise_lines:
+    elif ln_records:
         precision = ln_sum.get("mean_iou", 0.0)
         recall = ln_sum.get("mean_dice", 0.0)
         pass_rate = ln_sum.get("pass_rate", 0.0)
@@ -141,8 +219,8 @@ def _validate_multihead(
     return {
         "summary": {
             "val_loss": total_loss / denom,
-            "val_point_loss": total_pt_loss / denom if supervise_points else 0.0,
-            "val_line_loss": total_ln_loss / denom if supervise_lines else 0.0,
+            "val_point_loss": total_pt_loss / denom if pt_records else 0.0,
+            "val_line_loss": total_ln_loss / denom if ln_records else 0.0,
             "mean_localization_error_px": loc_err,
             "line_iou": ln_sum.get("mean_iou", 0.0),
             "line_dice": ln_sum.get("mean_dice", 0.0),
@@ -160,7 +238,7 @@ def train_v2_multihead(
     resume_from: Optional[Path] = None,
     init_from: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Execute or resume a multi-head (point + line) v2 training experiment."""
+    """Execute or resume a multi-head (point + line) or joint replay (D01-D08) experiment."""
     config = normalize_training_config(config)
     exp_cfg = config["experiment"]
     ds_cfg = config["dataset"]
@@ -182,12 +260,11 @@ def train_v2_multihead(
     set_global_seed(seed, deterministic=bool(train_cfg.get("deterministic", True)))
     save_config(config, exp_dir / "config.yaml")
 
-    root_dir = Path(ds_cfg["root_dir"])
     in_channels = int(model_cfg.get("in_channels", ds_cfg.get("resolution", {}).get("channels", 3)))
     sigma = float(model_cfg.get("heatmap_sigma", 2.5))
 
-    train_ds = GeoV2Dataset(root_dir / "training", in_channels=in_channels, point_sigma=sigma)
-    val_ds = GeoV2Dataset(root_dir / "validation", in_channels=in_channels, point_sigma=sigma)
+    train_ds = _build_split_dataset(ds_cfg, "training", in_channels=in_channels, sigma=sigma)
+    val_ds = _build_split_dataset(ds_cfg, "validation", in_channels=in_channels, sigma=sigma)
 
     batch_size = int(train_cfg["batch_size"])
     num_workers = int(train_cfg.get("num_workers", 0))
@@ -204,13 +281,15 @@ def train_v2_multihead(
         base_channels=int(model_cfg.get("base_channels", 16)),
     ).to(device)
     logger.info(
-        "MultiHeadGeoDetector | device=%s | supervise_points=%s supervise_lines=%s",
+        "MultiHeadGeoDetector | device=%s | train=%d val=%d | pts=%s lines=%s | replay=%s",
         device,
+        len(train_ds),
+        len(val_ds),
         supervise_points,
         supervise_lines,
+        bool(ds_cfg.get("dataset_roots")),
     )
 
-    criterion = HeatmapMSELoss()
     optimizer = torch.optim.Adam(
         model.parameters(),
         lr=float(train_cfg["learning_rate"]),
@@ -368,13 +447,16 @@ def train_v2_multihead(
 
                     optimizer.zero_grad()
                     preds = model(images)
-                    loss = torch.tensor(0.0, device=device)
-                    if supervise_points:
-                        loss = loss + criterion(preds["point_heatmap"], gt_pt_hm)
-                    if supervise_lines:
-                        loss = loss + criterion(preds["line_mask"], gt_ln_m) + 0.5 * criterion(
-                            preds["endpoint_heatmap"], gt_ep_hm
-                        )
+                    loss, _pt_lv, _ln_lv = _masked_multihead_loss(
+                        preds=preds,
+                        gt_pt_hm=gt_pt_hm,
+                        gt_ln_m=gt_ln_m,
+                        gt_ep_hm=gt_ep_hm,
+                        active_heads_batch=batch["active_heads"],
+                        supervise_points=supervise_points,
+                        supervise_lines=supervise_lines,
+                        device=device,
+                    )
                     loss.backward()
                     optimizer.step()
 
@@ -401,7 +483,6 @@ def train_v2_multihead(
                 val_out = _validate_multihead(
                     model=model,
                     loader=val_loader,
-                    criterion=criterion,
                     device=device,
                     conf_thresh=conf_thresh,
                     tol_px=tol_px,

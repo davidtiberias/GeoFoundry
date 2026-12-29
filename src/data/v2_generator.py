@@ -210,6 +210,12 @@ def _sample_count(rng: random.Random, count_cfg: Any) -> int:
     return int(count_cfg)
 
 
+def _sample_count_ok(value: int, count_cfg: Any) -> bool:
+    if isinstance(count_cfg, dict):
+        return int(count_cfg["min"]) <= value <= int(count_cfg["max"])
+    return value == int(count_cfg)
+
+
 def _derive_geometry_type(n_pts: int, n_lines: int) -> str:
     if n_pts > 0 and n_lines == 0:
         return "point" if n_pts == 1 else "point_collection"
@@ -363,6 +369,183 @@ def _is_point_independent(
     return True
 
 
+def _clip_line_to_rect(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    xmin: float,
+    ymin: float,
+    xmax: float,
+    ymax: float,
+) -> Optional[Tuple[float, float, float, float]]:
+    """Liang-Barsky exact clipping of segment (x1,y1)-(x2,y2) to axis-aligned box."""
+    dx = x2 - x1
+    dy = y2 - y1
+    p = (-dx, dx, -dy, dy)
+    q = (x1 - xmin, xmax - x1, y1 - ymin, ymax - y1)
+    u1, u2 = 0.0, 1.0
+    for pi, qi in zip(p, q):
+        if abs(pi) < 1e-12:
+            if qi < 0.0:
+                return None
+        else:
+            t = qi / pi
+            if pi < 0.0:
+                if t > u2:
+                    return None
+                if t > u1:
+                    u1 = t
+            else:
+                if t < u1:
+                    return None
+                if t < u2:
+                    u2 = t
+    return (x1 + u1 * dx, y1 + u1 * dy, x1 + u2 * dx, y1 + u2 * dy)
+
+
+def _generate_dot_grid_primitives(
+    rng: random.Random,
+    width: int,
+    height: int,
+    pts_cfg: Dict[str, Any],
+    pattern_cfg: Dict[str, Any],
+    pt_app: Dict[str, Any],
+    bg_rgb: RGB,
+) -> List[PointPrimitiveV2]:
+    """Generate a straight (50%) or rotated (50%) regular lattice of dots inside margin."""
+    margin = float(pts_cfg.get("margin", 8.0))
+    p_kind = str(pts_cfg.get("kind", "explicit"))
+    p_subpixel = bool(pts_cfg.get("subpixel", True))
+    rad_cfg = pts_cfg.get("radius", {"min": 1.2, "max": 3.5})
+    uniform_style = bool(pattern_cfg.get("uniform_appearance", True))
+
+    rows_cfg = pattern_cfg.get("rows", {"min": 2, "max": 6})
+    cols_cfg = pattern_cfg.get("cols", {"min": 2, "max": 6})
+    spacing_cfg = pattern_cfg.get("spacing", {"min": 14.0, "max": 26.0})
+    rot_prob = float(pattern_cfg.get("rotated_probability", 0.5))
+
+    rows = _sample_count(rng, rows_cfg)
+    cols = _sample_count(rng, cols_cfg)
+    spacing = rng.uniform(float(spacing_cfg["min"]), float(spacing_cfg["max"]))
+    angle = rng.uniform(0.0, math.pi * 0.5) if rng.random() < rot_prob else 0.0
+    cos_a, sin_a = math.cos(angle), math.sin(angle)
+
+    cx = width * 0.5 + rng.uniform(-10.0, 10.0)
+    cy = height * 0.5 + rng.uniform(-10.0, 10.0)
+    shared_rad = rng.uniform(float(rad_cfg["min"]), float(rad_cfg["max"]))
+    shared_col = _sample_rgb_with_contrast(rng, pt_app, bg_rgb)
+    shared_op = _sample_opacity(rng, pt_app)
+
+    points: List[PointPrimitiveV2] = []
+    for r in range(rows):
+        for c in range(cols):
+            lx = (c - (cols - 1) * 0.5) * spacing
+            ly = (r - (rows - 1) * 0.5) * spacing
+            x = cx + lx * cos_a - ly * sin_a
+            y = cy + lx * sin_a + ly * cos_a
+            if not p_subpixel:
+                x, y = float(round(x)), float(round(y))
+            if not (margin <= x <= width - margin and margin <= y <= height - margin):
+                continue
+            rad = shared_rad if uniform_style else rng.uniform(float(rad_cfg["min"]), float(rad_cfg["max"]))
+            col = shared_col if uniform_style else _sample_rgb_with_contrast(rng, pt_app, bg_rgb)
+            op = shared_op if uniform_style else _sample_opacity(rng, pt_app)
+            points.append(
+                PointPrimitiveV2(
+                    id=f"p{len(points):03d}",
+                    x=x,
+                    y=y,
+                    kind=p_kind,
+                    role="standalone",
+                    radius=rad,
+                    color=col,
+                    opacity=op,
+                    z_order=len(points) + 1,
+                )
+            )
+    return points
+
+
+def _generate_line_grid_primitives(
+    rng: random.Random,
+    width: int,
+    height: int,
+    lines_cfg: Dict[str, Any],
+    pattern_cfg: Dict[str, Any],
+    ln_app: Dict[str, Any],
+    bg_rgb: RGB,
+) -> List[LinePrimitiveV2]:
+    """Generate a straight (50%) or rotated (50%) orthogonal grid of lines clipped to margin."""
+    margin = float(lines_cfg.get("margin", 8.0))
+    thick_cfg = lines_cfg.get("thickness", {"min": 1.0, "max": 2.5})
+    cap_style = str(lines_cfg.get("cap_style", "round"))
+    min_len = float(lines_cfg.get("length", {"min": 12.0})["min"])
+    uniform_style = bool(pattern_cfg.get("uniform_appearance", True))
+
+    rows_cfg = pattern_cfg.get("rows", {"min": 2, "max": 5})
+    cols_cfg = pattern_cfg.get("cols", {"min": 2, "max": 5})
+    spacing_cfg = pattern_cfg.get("spacing", {"min": 16.0, "max": 30.0})
+    rot_prob = float(pattern_cfg.get("rotated_probability", 0.5))
+
+    n_rows = _sample_count(rng, rows_cfg)
+    n_cols = _sample_count(rng, cols_cfg)
+    spacing = rng.uniform(float(spacing_cfg["min"]), float(spacing_cfg["max"]))
+    angle = rng.uniform(0.0, math.pi * 0.5) if rng.random() < rot_prob else 0.0
+    cos_a, sin_a = math.cos(angle), math.sin(angle)
+
+    cx = width * 0.5 + rng.uniform(-8.0, 8.0)
+    cy = height * 0.5 + rng.uniform(-8.0, 8.0)
+    half_span_x = (n_cols - 1) * 0.5 * spacing + spacing * 0.35
+    half_span_y = (n_rows - 1) * 0.5 * spacing + spacing * 0.35
+
+    shared_thick = rng.uniform(float(thick_cfg["min"]), float(thick_cfg["max"]))
+    shared_col = _sample_rgb_with_contrast(rng, ln_app, bg_rgb)
+    shared_op = _sample_opacity(rng, ln_app)
+
+    lines: List[LinePrimitiveV2] = []
+    xmin, ymin, xmax, ymax = margin, margin, width - margin, height - margin
+
+    def _add_local_segment(lx1: float, ly1: float, lx2: float, ly2: float) -> None:
+        wx1 = cx + lx1 * cos_a - ly1 * sin_a
+        wy1 = cy + lx1 * sin_a + ly1 * cos_a
+        wx2 = cx + lx2 * cos_a - ly2 * sin_a
+        wy2 = cy + lx2 * sin_a + ly2 * cos_a
+        clipped = _clip_line_to_rect(wx1, wy1, wx2, wy2, xmin, ymin, xmax, ymax)
+        if clipped is None:
+            return
+        x1, y1, x2, y2 = clipped
+        if math.hypot(x2 - x1, y2 - y1) < min_len:
+            return
+        thick = shared_thick if uniform_style else rng.uniform(float(thick_cfg["min"]), float(thick_cfg["max"]))
+        col = shared_col if uniform_style else _sample_rgb_with_contrast(rng, ln_app, bg_rgb)
+        op = shared_op if uniform_style else _sample_opacity(rng, ln_app)
+        lines.append(
+            LinePrimitiveV2(
+                id=f"l{len(lines):03d}",
+                x1=x1,
+                y1=y1,
+                x2=x2,
+                y2=y2,
+                thickness=thick,
+                cap_style=cap_style,
+                color=col,
+                opacity=op,
+                z_order=len(lines) + 1,
+            )
+        )
+
+    for r in range(n_rows):
+        ly = (r - (n_rows - 1) * 0.5) * spacing
+        _add_local_segment(-half_span_x, ly, half_span_x, ly)
+
+    for c in range(n_cols):
+        lx = (c - (n_cols - 1) * 0.5) * spacing
+        _add_local_segment(lx, -half_span_y, lx, half_span_y)
+
+    return lines
+
+
 def generate_sample_spec_v2(
     sample_id: str,
     cfg: Dict[str, Any],
@@ -403,8 +586,28 @@ def generate_sample_spec_v2(
     lines: List[LinePrimitiveV2] = []
     points: List[PointPrimitiveV2] = []
 
+    pattern_cfg = geom_cfg.get("pattern")
+    pattern_mode = str(pattern_cfg.get("mode", "")).lower() if isinstance(pattern_cfg, dict) else ""
+
+    if pattern_mode == "dot_grid":
+        for _attempt in range(max_attempts):
+            cand_pts = _generate_dot_grid_primitives(rng, width, height, pts_cfg, pattern_cfg, pt_app, bg_rgb)
+            if _sample_count_ok(len(cand_pts), pts_cfg.get("count", {"min": 1, "max": 64})):
+                points = cand_pts
+                break
+        if not points:
+            raise RuntimeError(f"Failed to generate dot_grid sample {sample_id}")
+    elif pattern_mode == "line_grid":
+        for _attempt in range(max_attempts):
+            cand_lines = _generate_line_grid_primitives(rng, width, height, lines_cfg, pattern_cfg, ln_app, bg_rgb)
+            if _sample_count_ok(len(cand_lines), lines_cfg.get("count", {"min": 2, "max": 20})):
+                lines = cand_lines
+                break
+        if not lines:
+            raise RuntimeError(f"Failed to generate line_grid sample {sample_id}")
+
     # 1. Place lines first (harder spatial footprint than dots)
-    if target_lines > 0:
+    if not pattern_mode and target_lines > 0:
         l_margin = float(lines_cfg.get("margin", 8.0))
         l_len_cfg = lines_cfg.get("length", {"min": 15.0, "max": 90.0})
         l_thick_cfg = lines_cfg.get("thickness", {"min": 1.0, "max": 3.0})
@@ -461,7 +664,7 @@ def generate_sample_spec_v2(
             )
 
     # 2. Place points (optionally honoring requested relationship mode when lines exist)
-    if target_pts > 0:
+    if not pattern_mode and target_pts > 0:
         p_margin = float(pts_cfg.get("margin", 8.0))
         p_kind = str(pts_cfg.get("kind", "explicit"))
         p_zone = str(pts_cfg.get("position_zone", "random"))

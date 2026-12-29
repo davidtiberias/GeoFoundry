@@ -42,6 +42,9 @@ class LineSegment2D:
         return 0.0 if abs(ang - 180.0) < 1e-9 else float(ang)
 
     def to_dict(self) -> dict:
+        ang = round(self.angle_deg, 4)
+        if ang >= 180.0:
+            ang = 0.0
         return {
             "id": str(self.id),
             "x1": round(float(self.x1), 4),
@@ -49,7 +52,7 @@ class LineSegment2D:
             "x2": round(float(self.x2), 4),
             "y2": round(float(self.y2), 4),
             "length": round(self.length, 4),
-            "angle_deg": round(self.angle_deg, 4),
+            "angle_deg": ang,
         }
 
 

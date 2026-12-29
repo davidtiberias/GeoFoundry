@@ -84,7 +84,7 @@ def test_geocore_line_has_no_torch_and_predicates_work():
     assert em.shape == (128, 128) and float(em[64, 20]) == pytest.approx(1.0, abs=1e-4)
 
 
-@pytest.mark.parametrize("config_id", ["D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08"])
+@pytest.mark.parametrize("config_id", ["D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08", "D09", "D10"])
 def test_all_eight_v2_configs_generate_validate_and_stay_deterministic(config_id: str, tmp_path: Path):
     cfg = load_config(f"configs/v2/{config_id}.yaml")
     split_dirs = {}

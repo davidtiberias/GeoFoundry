@@ -1,0 +1,61 @@
+schema_version: "2.0"
+
+experiment:
+  id: all_d01_d08_experiment_001
+  stage: M03
+  name: v2_all_d01_d08_joint_replay
+  hypothesis: >
+    Joint multi-head replay training across all D01-D08 configs with per-sample
+    active_heads loss masking preserves both dot and line detection simultaneously
+    without catastrophic forgetting.
+  seed: 34567
+  output_dir: experiments/v2/ALL_D01_D08/experiment_001
+
+dataset:
+  name: geofoundry_v2_001_all
+  stage: M03
+  root_dir: datasets/generated/geofoundry_v2_001/D08
+  dataset_roots:
+    - datasets/generated/geofoundry_v2_001/D01
+    - datasets/generated/geofoundry_v2_001/D02
+    - datasets/generated/geofoundry_v2_001/D03
+    - datasets/generated/geofoundry_v2_001/D04
+    - datasets/generated/geofoundry_v2_001/D05
+    - datasets/generated/geofoundry_v2_001/D06
+    - datasets/generated/geofoundry_v2_001/D07
+    - datasets/generated/geofoundry_v2_001/D08
+  resolution:
+    width: 128
+    height: 128
+    channels: 3
+  geometry:
+    type: mixed_primitives
+
+geometry:
+  points:
+    enabled: true
+  lines:
+    enabled: true
+
+model:
+  name: geomind_multihead_all_v2
+  in_channels: 3
+  base_channels: 16
+  heatmap_sigma: 2.5
+
+training:
+  device: auto
+  epochs: 20
+  batch_size: 32
+  learning_rate: 0.0005
+  weight_decay: 0.0001
+  keep_best_k: 3
+  num_workers: 0
+  deterministic: true
+
+evaluation:
+  confidence_threshold: 0.35
+  tolerance_px: 2.0
+  min_peak_distance: 5
+  max_failure_cases: 50
+  max_visual_diagnostics: 12

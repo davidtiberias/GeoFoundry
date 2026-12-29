@@ -16,8 +16,8 @@ echo ==================================================
 echo  GeoFoundry - Unified Launcher (v2)
 echo ==================================================
 echo  [1] Open Training Monitor (GUI)      [default]
-echo  [2] Generate v2 Dataset (D01-D08 single)
-echo  [3] Generate v2 Dataset (ALL D01-D08)
+echo  [2] Generate v2 Dataset (D01-D10 single)
+echo  [3] Generate v2 Dataset (ALL D01-D10)
 echo  [4] Run Training Pipeline (tests + train + eval)
 echo  [R] Resume Interrupted D02 Training
 echo ==================================================
@@ -40,12 +40,13 @@ exit /b 0
 
 :gen_single
 echo.
-echo  D01: Single dot              D05: Single dot + single line
-echo  D02: Multiple dots (1-20)    D06: Multiple dots + single line
-echo  D03: Single line             D07: Single dot + multiple lines
-echo  D04: Multiple lines (2-10)   D08: Multiple dots + multiple lines
+echo  D01: Single dot              D06: Multiple dots + single line
+echo  D02: Multiple dots (1-20)    D07: Single dot + multiple lines
+echo  D03: Single line             D08: Multiple dots + multiple lines
+echo  D04: Multiple lines (2-10)   D09: Dot grid (straight/rotated)
+echo  D05: Single dot + single ln  D10: Line grid (straight/rotated)
 echo.
-set /p DS_ID="Enter config ID [D01-D08] (default D02): "
+set /p DS_ID="Enter config ID [D01-D10] (default D02): "
 if "%DS_ID%"=="" set "DS_ID=D02"
 set "CFG=configs\v2\%DS_ID%.yaml"
 if not exist "%CFG%" (
@@ -67,9 +68,9 @@ echo Dataset %DS_ID% ready: datasets\generated\geofoundry_v2_001\%DS_ID%
 goto :ask_open_mon
 
 :gen_all
-set /p LIMIT="Max samples per split (Enter = full 34,000 dataset): "
+set /p LIMIT="Max samples per split (Enter = full D01-D10 dataset): "
 echo.
-echo Generating ALL v2 configs (D01-D08) with validation and contact sheets...
+echo Generating ALL v2 configs (D01-D10) with validation and contact sheets...
 if "%LIMIT%"=="" (
     "%PYTHON%" scripts\generate_dataset_v2.py --all --contact-sheet
 ) else (

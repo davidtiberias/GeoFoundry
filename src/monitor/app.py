@@ -456,13 +456,23 @@ class TrainingMonitorApp:
             messagebox.showerror("Config Not Found", f"Missing config: {cfg_path}")
             return
         self.config = normalize_training_config(load_config(cfg_path))
-        ds_root = self._get_dataset_root()
-        if not (ds_root / "training" / "manifest.json").exists():
-            messagebox.showerror(
-                "Dataset Not Found",
-                f"Training dataset missing at:\n{ds_root / 'training'}\n\nRun generate_dataset.bat first.",
-            )
-            return
+        ds_roots = self.config.get("dataset", {}).get("dataset_roots")
+        if ds_roots:
+            found_any = any((self.project_root / r / "training" / "manifest.json").exists() for r in ds_roots)
+            if not found_any:
+                messagebox.showerror(
+                    "Dataset Not Found",
+                    "No valid training splits found in dataset_roots.\n\nRun generate_dataset options in run_monitor.bat first.",
+                )
+                return
+        else:
+            ds_root = self._get_dataset_root()
+            if not (ds_root / "training" / "manifest.json").exists():
+                messagebox.showerror(
+                    "Dataset Not Found",
+                    f"Training dataset missing at:\n{ds_root / 'training'}\n\nRun generate_dataset in run_monitor.bat first.",
+                )
+                return
 
         try:
             epochs_override = self._parse_epochs_override()

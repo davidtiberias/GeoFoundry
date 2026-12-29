@@ -98,7 +98,8 @@ def main() -> None:
         raise FileNotFoundError(f"Init checkpoint not found: {init_path}")
 
     lines_enabled = bool(config.get("geometry", {}).get("lines", {}).get("enabled", False))
-    use_multihead = bool(args.multi_head or lines_enabled)
+    is_replay = bool(config.get("dataset", {}).get("dataset_roots"))
+    use_multihead = bool(args.multi_head or lines_enabled or is_replay)
 
     if use_multihead:
         report = train_v2_multihead(config, resume_from=resume_path, init_from=init_path)
