@@ -44,7 +44,8 @@ def validate_epoch(
         num_batches += 1
 
         heatmaps_np = preds.squeeze(1).cpu().numpy()
-        if multi_point:
+        has_non_single = any(len(g) != 1 for g in gt_points)
+        if multi_point or has_non_single:
             batch_records = evaluate_multi_point_batch(
                 pred_heatmaps=heatmaps_np,
                 gt_points_list=gt_points,
@@ -63,6 +64,7 @@ def validate_epoch(
             )
         records.extend(batch_records)
 
-    summary = summarize_multi_point_metrics(records) if multi_point else summarize_stage_01_metrics(records)
+    use_multi_summary = multi_point or any("gt_count" in r for r in records)
+    summary = summarize_multi_point_metrics(records) if use_multi_summary else summarize_stage_01_metrics(records)
     summary["val_loss"] = total_loss / max(1, num_batches)
     return {"summary": summary, "records": records}

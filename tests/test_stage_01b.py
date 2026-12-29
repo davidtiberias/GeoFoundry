@@ -38,8 +38,24 @@ def test_multi_peak_extraction_and_one_to_one_matching():
 
 
 def test_stage_01b_dataset_generation_and_loading(tmp_path: Path):
-    cfg = load_config("configs/stage_01b_1.yaml")
-    ds_cfg = cfg["dataset"]
+    ds_cfg = {
+        "name": "multiple_dots_test",
+        "stage": 1,
+        "substage": 1,
+        "resolution": {"width": 128, "height": 128, "channels": 3},
+        "geometry": {
+            "type": "point_collection",
+            "count": {"min": 1, "max": 10},
+            "position": {"random": True, "margin": 8, "subpixel": True, "minimum_separation": 10},
+            "radius": {"min": 1.0, "max": 5.0},
+        },
+        "rendering": {
+            "background": [255, 255, 255],
+            "antialiasing": True,
+            "supersampling": 4,
+            "colors": {"mode": "black", "values": [[0, 0, 0]]},
+        },
+    }
 
     split_dir = generate_split(
         split_name="training",

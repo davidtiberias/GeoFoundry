@@ -24,19 +24,20 @@ from src.evaluation.metrics import (
 from src.evaluation.visualize import save_prediction_diagnostic
 from src.models.point_detector import PointDetector
 from src.training.checkpoint import load_checkpoint
+from src.training.train import normalize_training_config
 from src.utils.config import load_config
 from src.utils.logging import get_logger
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="GeoEvaluator — Stage 01 Evaluation")
-    parser.add_argument("--config", type=str, default="configs/stage_01.yaml")
+    parser.add_argument("--config", type=str, default="configs/v2/D02.yaml")
     parser.add_argument("--experiment", type=str, required=True, help="Path to experiment directory")
     parser.add_argument("--split", type=str, default="testing", choices=["validation", "testing"])
     args = parser.parse_args()
 
     logger = get_logger("GeoEvaluator")
-    cfg = load_config(args.config)
+    cfg = normalize_training_config(load_config(args.config))
     exp_dir = Path(args.experiment)
     ckpt_path = exp_dir / "checkpoints" / "best_model.pt"
     if not ckpt_path.exists():

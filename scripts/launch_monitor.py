@@ -13,7 +13,7 @@ from src.monitor.app import launch_monitor
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="GeoFoundry Native Desktop Training Monitor")
-    parser.add_argument("--config", type=str, default="configs/stage_01.yaml")
+    parser.add_argument("--config", type=str, default="configs/v2/D02.yaml")
     args = parser.parse_args()
 
     launch_monitor(project_root=PROJECT_ROOT, config_path=Path(args.config))

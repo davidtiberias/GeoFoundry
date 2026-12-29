@@ -9,8 +9,23 @@ from src.utils.config import load_config
 
 
 def test_generate_validate_and_load_split(tmp_path: Path):
-    cfg = load_config("configs/stage_01.yaml")
-    ds_cfg = cfg["dataset"]
+    ds_cfg = {
+        "name": "single_point_test",
+        "stage": 1,
+        "resolution": {"width": 128, "height": 128},
+        "geometry": {
+            "type": "point",
+            "count": 1,
+            "position": {"random": True, "margin": 8, "subpixel": True},
+            "radius": {"min": 1.0, "max": 4.0},
+        },
+        "rendering": {
+            "background": 255,
+            "foreground": {"min": 0, "max": 40},
+            "antialiasing": True,
+            "supersampling": 4,
+        },
+    }
 
     split_dir = generate_split(
         split_name="training",

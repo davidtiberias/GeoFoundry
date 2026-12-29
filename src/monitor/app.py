@@ -14,11 +14,14 @@ from matplotlib.figure import Figure
 import numpy as np
 from PIL import Image
 
-from src.data.augmentation import apply_augmentation
+from src.data.v2_generator import load_annotation_unified
+from src.data.v2_renderer import apply_degradation_v2
+from src.data.v2_validator import validate_split_v2
 from src.data.validator import validate_split_directory
 from src.geometry.point import Point2D, euclidean_distance, match_points_one_to_one, points_within_bounds
 from src.inference.predictor import GeometryPredictor
 from src.monitor.comm import ExperimentReader, TrainingController, get_system_stats
+from src.training.train import normalize_training_config
 from src.utils.config import load_config
 
 
@@ -56,18 +59,33 @@ class TrainingMonitorApp:
         self.root.geometry("1280x840")
         self.root.minsize(1024, 700)
 
-        default_cfg = initial_config or (self.project_root / "configs" / "stage_01.yaml")
+        default_cfg = initial_config or (self.project_root / "configs" / "v2" / "D02.yaml")
         self.config_path_var = tk.StringVar(value=str(default_cfg))
-        self.config: Dict[str, Any] = load_config(default_cfg) if default_cfg.exists() else {}
+        raw_cfg = load_config(default_cfg) if default_cfg.exists() else {}
+        self.config: Dict[str, Any] = normalize_training_config(raw_cfg) if raw_cfg else {}
 
         default_exp = self.project_root / self.config.get("experiment", {}).get(
-            "output_dir", "experiments/stage_01/single_point/experiment_001"
+            "output_dir", "experiments/v2/D02/experiment_001"
         )
         self.exp_dir_var = tk.StringVar(value=str(default_exp))
         default_ckpt = default_exp / "checkpoints" / "best_model.pt"
         if not default_ckpt.exists():
             default_ckpt = default_exp / "checkpoints" / "best.pt"
         self.checkpoint_path_var = tk.StringVar(value=str(default_ckpt))
+        self.init_from_var = tk.StringVar(value="")
+        self.epochs_override_var = tk.StringVar()
+        self.device_var = tk.StringVar()
+        self.batch_size_var = tk.StringVar()
+        self.lr_var = tk.StringVar()
+        self.weight_decay_var = tk.StringVar()
+        self.keep_best_k_var = tk.StringVar()
+        self.base_channels_var = tk.StringVar()
+        self.heatmap_sigma_var = tk.StringVar()
+        self.conf_threshold_var = tk.StringVar()
+        self.tolerance_px_var = tk.StringVar()
+        self.min_peak_dist_var = tk.StringVar()
+        self.deterministic_var = tk.BooleanVar(value=True)
+        self._sync_settings_from_config()
 
         self.reader = ExperimentReader(Path(self.exp_dir_var.get()))
         self._last_metric_count = -1
@@ -91,14 +109,17 @@ class TrainingMonitorApp:
         self.tab_overview = ttk.Frame(self.notebook)
         self.tab_inspector = ttk.Frame(self.notebook)
         self.tab_dataset = ttk.Frame(self.notebook)
+        self.tab_settings = ttk.Frame(self.notebook)
 
         self.notebook.add(self.tab_overview, text="Overview & Live Graphs")
         self.notebook.add(self.tab_inspector, text="Visual Prediction Inspector")
         self.notebook.add(self.tab_dataset, text="Dataset Inspector")
+        self.notebook.add(self.tab_settings, text="Training Settings")
 
         self._build_overview_tab()
         self._build_inspector_tab()
         self._build_dataset_tab()
+        self._build_settings_tab()
 
     def _build_top_bar(self) -> None:
         top = ttk.Frame(self.root, padding=8)
@@ -116,7 +137,7 @@ class TrainingMonitorApp:
         ttk.Button(paths_frame, text="Browse", command=self._browse_experiment).pack(side=tk.LEFT, padx=(0, 10))
 
         controls = ttk.Frame(top)
-        controls.pack(fill=tk.X)
+        controls.pack(fill=tk.X, pady=(0, 4))
 
         ttk.Button(controls, text="Start Training", command=self._on_start).pack(side=tk.LEFT, padx=2)
         ttk.Button(controls, text="Pause", command=lambda: self._on_cmd("pause")).pack(side=tk.LEFT, padx=2)
@@ -127,6 +148,24 @@ class TrainingMonitorApp:
         )
         ttk.Button(controls, text="Load Checkpoint", command=self._on_load_checkpoint).pack(side=tk.LEFT, padx=2)
         ttk.Button(controls, text="Refresh Metrics", command=self.refresh_all).pack(side=tk.RIGHT, padx=2)
+
+        transfer = ttk.Frame(top)
+        transfer.pack(fill=tk.X)
+
+        ttk.Label(transfer, text="Device:").pack(side=tk.LEFT)
+        ttk.Combobox(
+            transfer,
+            textvariable=self.device_var,
+            values=["auto", "cuda", "cpu"],
+            width=7,
+            state="readonly",
+        ).pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Label(transfer, text="Epochs:").pack(side=tk.LEFT)
+        ttk.Entry(transfer, textvariable=self.epochs_override_var, width=6).pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Label(transfer, text="Init From (Transfer):").pack(side=tk.LEFT)
+        ttk.Entry(transfer, textvariable=self.init_from_var, width=46).pack(side=tk.LEFT, padx=(4, 2))
+        ttk.Button(transfer, text="Browse", command=self._browse_init_from).pack(side=tk.LEFT, padx=2)
+        ttk.Button(transfer, text="Clear", command=lambda: self.init_from_var.set("")).pack(side=tk.LEFT, padx=2)
 
     def _build_overview_tab(self) -> None:
         overview = ttk.LabelFrame(self.tab_overview, text="Training Overview", padding=8)
@@ -139,6 +178,7 @@ class TrainingMonitorApp:
             ("Step", "step"),
             ("Duration", "duration"),
             ("ETA", "eta"),
+            ("Heartbeat", "heartbeat"),
             ("Learning Rate", "lr"),
             ("Train Loss", "train_loss"),
             ("Val Loss", "val_loss"),
@@ -153,14 +193,14 @@ class TrainingMonitorApp:
             ttk.Label(overview, text=f"{label}:", font=("Segoe UI", 9, "bold")).grid(
                 row=r, column=c * 2, sticky=tk.W, padx=(6, 2), pady=2
             )
-            ttk.Label(overview, textvariable=var, width=18).grid(
-                row=r, column=c * 2 + 1, sticky=tk.W, padx=(0, 10), pady=2
+            ttk.Label(overview, textvariable=var, width=22 if key == "status" else 16).grid(
+                row=r, column=c * 2 + 1, sticky=tk.W, padx=(0, 8), pady=2
             )
 
         graphs_frame = ttk.LabelFrame(self.tab_overview, text="Live Training Graphs (Zoom & Pan Enabled)", padding=4)
-        graphs_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        graphs_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 4))
 
-        self.fig_metrics = Figure(figsize=(10, 5.5), dpi=100)
+        self.fig_metrics = Figure(figsize=(10, 4.6), dpi=100)
         self.ax_loss = self.fig_metrics.add_subplot(221)
         self.ax_lr = self.fig_metrics.add_subplot(222)
         self.ax_err = self.fig_metrics.add_subplot(223)
@@ -170,6 +210,11 @@ class TrainingMonitorApp:
         self.toolbar_metrics = NavigationToolbar2Tk(self.canvas_metrics, graphs_frame)
         self.toolbar_metrics.update()
         self.canvas_metrics.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+        log_frame = ttk.LabelFrame(self.tab_overview, text="Live Training / Launcher Log", padding=4)
+        log_frame.pack(fill=tk.X, padx=8, pady=(0, 8))
+        self.log_text = tk.Text(log_frame, height=5, wrap=tk.NONE, state=tk.DISABLED, font=("Consolas", 8))
+        self.log_text.pack(fill=tk.X, expand=True)
 
     def _build_inspector_tab(self) -> None:
         bar = ttk.Frame(self.tab_inspector, padding=6)
@@ -255,6 +300,106 @@ class TrainingMonitorApp:
         self.toolbar_ds.update()
         self.canvas_ds.get_tk_widget().pack(fill=tk.BOTH, expand=True)
 
+    def _build_settings_tab(self) -> None:
+        container = ttk.Frame(self.tab_settings, padding=14)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        train_box = ttk.LabelFrame(container, text="Training & Compute", padding=10)
+        train_box.grid(row=0, column=0, sticky=tk.NSEW, padx=(0, 10), pady=4)
+
+        ttk.Label(train_box, text="Device (GPU / CPU):").grid(row=0, column=0, sticky=tk.W, pady=4)
+        ttk.Combobox(
+            train_box, textvariable=self.device_var, values=["auto", "cuda", "cpu"], width=12, state="readonly"
+        ).grid(row=0, column=1, sticky=tk.W, padx=8, pady=4)
+
+        t_fields = [
+            ("Epochs:", self.epochs_override_var),
+            ("Batch Size:", self.batch_size_var),
+            ("Learning Rate:", self.lr_var),
+            ("Weight Decay:", self.weight_decay_var),
+            ("Keep Best K Checkpoints:", self.keep_best_k_var),
+        ]
+        for idx, (label, var) in enumerate(t_fields, start=1):
+            ttk.Label(train_box, text=label).grid(row=idx, column=0, sticky=tk.W, pady=4)
+            ttk.Entry(train_box, textvariable=var, width=15).grid(row=idx, column=1, sticky=tk.W, padx=8, pady=4)
+
+        ttk.Checkbutton(train_box, text="Deterministic Algorithms", variable=self.deterministic_var).grid(
+            row=len(t_fields) + 1, column=0, columnspan=2, sticky=tk.W, pady=6
+        )
+
+        model_box = ttk.LabelFrame(container, text="Model & Evaluation", padding=10)
+        model_box.grid(row=0, column=1, sticky=tk.NSEW, pady=4)
+
+        m_fields = [
+            ("Base Channels (CNN width):", self.base_channels_var),
+            ("Heatmap Sigma (px):", self.heatmap_sigma_var),
+            ("Confidence Threshold:", self.conf_threshold_var),
+            ("Localization Tolerance (px):", self.tolerance_px_var),
+            ("Min Peak Distance (NMS px):", self.min_peak_dist_var),
+        ]
+        for idx, (label, var) in enumerate(m_fields):
+            ttk.Label(model_box, text=label).grid(row=idx, column=0, sticky=tk.W, pady=4)
+            ttk.Entry(model_box, textvariable=var, width=15).grid(row=idx, column=1, sticky=tk.W, padx=8, pady=4)
+
+        ttk.Label(
+            container,
+            text="Note: 'auto' uses CUDA GPU automatically when available, otherwise falls back to CPU.\n"
+                 "Changes apply when you click Start Training or Resume (original YAML config stays untouched).",
+            foreground="#444444",
+        ).grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(10, 6))
+
+        ttk.Button(container, text="Reset to Config Defaults", command=self._sync_settings_from_config).grid(
+            row=2, column=0, sticky=tk.W, pady=4
+        )
+
+    def _sync_settings_from_config(self) -> None:
+        tr = self.config.get("training", {})
+        md = self.config.get("model", {})
+        ev = self.config.get("evaluation", {})
+        self.device_var.set(str(tr.get("device", "auto")))
+        self.epochs_override_var.set(str(tr.get("epochs", 20)))
+        self.batch_size_var.set(str(tr.get("batch_size", 32)))
+        self.lr_var.set(str(tr.get("learning_rate", 0.001)))
+        self.weight_decay_var.set(str(tr.get("weight_decay", 0.0001)))
+        self.keep_best_k_var.set(str(tr.get("keep_best_k", 3)))
+        self.base_channels_var.set(str(md.get("base_channels", 16)))
+        self.heatmap_sigma_var.set(str(md.get("heatmap_sigma", 2.5)))
+        self.conf_threshold_var.set(str(ev.get("confidence_threshold", 0.35)))
+        self.tolerance_px_var.set(str(ev.get("tolerance_px", 2.0)))
+        self.min_peak_dist_var.set(str(ev.get("min_peak_distance", 5)))
+        self.deterministic_var.set(bool(tr.get("deterministic", True)))
+
+    def _collect_training_cli_args(self) -> List[str]:
+        args: List[str] = ["--device", self.device_var.get().strip() or "auto"]
+        batch_size = int(self.batch_size_var.get().strip())
+        lr = float(self.lr_var.get().strip())
+        wd = float(self.weight_decay_var.get().strip())
+        keep_k = int(self.keep_best_k_var.get().strip())
+        base_ch = int(self.base_channels_var.get().strip())
+        sigma = float(self.heatmap_sigma_var.get().strip())
+        conf = float(self.conf_threshold_var.get().strip())
+        tol = float(self.tolerance_px_var.get().strip())
+        min_pk = int(self.min_peak_dist_var.get().strip())
+        if batch_size < 1 or keep_k < 1 or base_ch < 1 or min_pk < 1:
+            raise ValueError("Batch size, keep-best-k, base channels, and min peak distance must be >= 1.")
+        if lr <= 0 or sigma <= 0 or tol <= 0:
+            raise ValueError("Learning rate, heatmap sigma, and tolerance must be > 0.")
+        args.extend(
+            [
+                "--batch-size", str(batch_size),
+                "--lr", str(lr),
+                "--weight-decay", str(wd),
+                "--keep-best-k", str(keep_k),
+                "--base-channels", str(base_ch),
+                "--heatmap-sigma", str(sigma),
+                "--conf-threshold", str(conf),
+                "--tolerance-px", str(tol),
+                "--min-peak-distance", str(min_pk),
+                "--deterministic", "true" if self.deterministic_var.get() else "false",
+            ]
+        )
+        return args
+
     # ---- Actions & Controls ----
     def _browse_config(self) -> None:
         path = filedialog.askopenfilename(
@@ -263,9 +408,10 @@ class TrainingMonitorApp:
         )
         if path:
             self.config_path_var.set(path)
-            self.config = load_config(path)
+            self.config = normalize_training_config(load_config(path))
+            self._sync_settings_from_config()
             exp_out = self.project_root / self.config.get("experiment", {}).get(
-                "output_dir", "experiments/stage_01/single_point/experiment_001"
+                "output_dir", "experiments/v2/D02/experiment_001"
             )
             self.exp_dir_var.set(str(exp_out))
             ckpt = exp_out / "checkpoints" / "best_model.pt"
@@ -287,29 +433,106 @@ class TrainingMonitorApp:
             self._last_metric_count = -1
             self.refresh_all()
 
+    def _browse_init_from(self) -> None:
+        path = filedialog.askopenfilename(
+            initialdir=str(self.project_root / "experiments"),
+            filetypes=[("PyTorch Checkpoint", "*.pt")],
+        )
+        if path:
+            self.init_from_var.set(path)
+
+    def _parse_epochs_override(self) -> Optional[int]:
+        raw = self.epochs_override_var.get().strip()
+        if not raw:
+            return None
+        val = int(raw)
+        if val < 1:
+            raise ValueError("Epochs must be >= 1")
+        return val
+
     def _on_start(self) -> None:
         cfg_path = Path(self.config_path_var.get())
         if not cfg_path.exists():
             messagebox.showerror("Config Not Found", f"Missing config: {cfg_path}")
             return
-        self.config = load_config(cfg_path)
+        self.config = normalize_training_config(load_config(cfg_path))
+        ds_root = self._get_dataset_root()
+        if not (ds_root / "training" / "manifest.json").exists():
+            messagebox.showerror(
+                "Dataset Not Found",
+                f"Training dataset missing at:\n{ds_root / 'training'}\n\nRun generate_dataset.bat first.",
+            )
+            return
+
+        try:
+            epochs_override = self._parse_epochs_override()
+            extra_args = self._collect_training_cli_args()
+        except ValueError as exc:
+            messagebox.showerror("Invalid Settings", str(exc))
+            return
+
+        init_raw = self.init_from_var.get().strip()
+        init_path: Optional[Path] = Path(init_raw) if init_raw else None
+        if init_path is not None and not init_path.exists():
+            messagebox.showerror("Init Checkpoint Not Found", f"Missing checkpoint:\n{init_path}")
+            return
+
         exp_dir = self.project_root / self.config["experiment"]["output_dir"]
         self.exp_dir_var.set(str(exp_dir))
         self.reader = ExperimentReader(exp_dir)
-        self.controller.start_training(cfg_path)
-        self.overview_vars["status"].set("starting...")
+        try:
+            proc = self.controller.start_training(
+                cfg_path,
+                exp_dir=exp_dir,
+                resume=False,
+                epochs=epochs_override,
+                init_from=init_path,
+                extra_args=extra_args,
+            )
+            mode = "TRANSFERRING" if init_path is not None else "STARTING"
+            self.overview_vars["status"].set(f"{mode} (PID {proc.pid})")
+            self._last_metric_count = -1
+            self.refresh_overview_and_graphs()
+        except Exception as exc:
+            messagebox.showerror("Launch Failed", str(exc))
 
     def _on_cmd(self, command: str) -> None:
         exp_dir = Path(self.exp_dir_var.get())
         if command == "resume":
-            current_status = str(self.reader.read_status().get("status", "idle")).lower()
-            last_ckpt = exp_dir / "checkpoints" / "last_checkpoint.pt"
-            if current_status in ("stopped", "idle") and last_ckpt.exists():
-                cfg_path = Path(self.config_path_var.get())
-                if cfg_path.exists():
-                    self.controller.start_training(cfg_path, resume=True)
-                    self.overview_vars["status"].set("resuming...")
+            status = self.reader.read_status()
+            alive = bool(status.get("process_alive", False))
+            raw_status = str(status.get("status", "idle")).lower()
+            if alive and raw_status == "paused":
+                self.controller.send_command(exp_dir, "resume")
+                return
+            if not alive:
+                resume_ckpt = self.reader.find_resume_checkpoint()
+                if resume_ckpt is None:
+                    messagebox.showwarning(
+                        "No Checkpoint to Resume",
+                        f"No last_checkpoint.pt (or last.pt) found in:\n{exp_dir / 'checkpoints'}\n\n"
+                        "Click 'Start Training' to begin a new run.",
+                    )
                     return
+                cfg_path = Path(self.config_path_var.get())
+                if not cfg_path.exists():
+                    messagebox.showerror("Config Not Found", f"Missing config: {cfg_path}")
+                    return
+                try:
+                    epochs_override = self._parse_epochs_override()
+                    extra_args = self._collect_training_cli_args()
+                    proc = self.controller.start_training(
+                        cfg_path,
+                        exp_dir=exp_dir,
+                        resume=True,
+                        epochs=epochs_override,
+                        extra_args=extra_args,
+                    )
+                    self.overview_vars["status"].set(f"RESUMING (PID {proc.pid})")
+                    self.refresh_overview_and_graphs()
+                except Exception as exc:
+                    messagebox.showerror("Resume Failed", str(exc))
+                return
         self.controller.send_command(exp_dir, command)
 
     def _on_load_checkpoint(self) -> None:
@@ -343,11 +566,13 @@ class TrainingMonitorApp:
         status = self.reader.read_status()
         sys_stats = get_system_stats()
 
-        self.overview_vars["status"].set(str(status.get("status", "idle")).upper())
+        self.overview_vars["status"].set(str(status.get("display_status", status.get("status", "idle"))))
         self.overview_vars["epoch"].set(f"{status.get('epoch', 0)} / {status.get('total_epochs', 0)}")
         self.overview_vars["step"].set(f"{status.get('step', 0)} / {status.get('total_steps', 0)}")
         self.overview_vars["duration"].set(_format_duration(status.get("elapsed_sec")))
         self.overview_vars["eta"].set(_format_duration(status.get("eta_sec")))
+        age = status.get("heartbeat_age_sec")
+        self.overview_vars["heartbeat"].set(f"{_format_duration(age)} ago" if age is not None else "--")
         self.overview_vars["lr"].set(_fmt_float(status.get("learning_rate"), ".6f"))
         self.overview_vars["train_loss"].set(_fmt_float(status.get("train_loss"), ".6f"))
         self.overview_vars["val_loss"].set(_fmt_float(status.get("val_loss"), ".6f"))
@@ -355,6 +580,13 @@ class TrainingMonitorApp:
         self.overview_vars["best_val"].set(f"{_fmt_float(best_val, '.3f')} px" if best_val is not None else "--")
         self.overview_vars["compute"].set(sys_stats["compute"])
         self.overview_vars["ram"].set(sys_stats["ram"])
+
+        log_tail = self.reader.read_recent_logs(max_lines=6)
+        self.log_text.configure(state=tk.NORMAL)
+        self.log_text.delete("1.0", tk.END)
+        self.log_text.insert(tk.END, log_tail)
+        self.log_text.see(tk.END)
+        self.log_text.configure(state=tk.DISABLED)
 
         rows = self.reader.read_metrics()
         if len(rows) != self._last_metric_count:
@@ -404,7 +636,10 @@ class TrainingMonitorApp:
 
     # ---- Visual Prediction Inspector ----
     def _get_dataset_root(self) -> Path:
-        ds_rel = self.config.get("dataset", {}).get("root_dir", "datasets/generated/stage_01")
+        if "collection" in self.config:
+            col = self.config["collection"]
+            return self.project_root / col["root_dir"] / str(col["config_id"])
+        ds_rel = self.config.get("dataset", {}).get("root_dir", "datasets/generated/geofoundry_v2_001/D02")
         return self.project_root / ds_rel
 
     def _reload_inspector_samples(self) -> None:
@@ -474,14 +709,15 @@ class TrainingMonitorApp:
         entry = self._pred_samples[self._pred_index]
         split_dir = self._get_dataset_root() / self.pred_split_var.get()
 
+        ann = load_annotation_unified(split_dir / entry["annotation"])
+        img_meta = ann["image"]
         with Image.open(split_dir / entry["image"]) as img:
-            raw_img = img.convert("RGB") if int(ann_channels := self.config.get("dataset", {}).get("resolution", {}).get("channels", 1)) == 3 else img.convert("L")
+            raw_img = img.convert("RGB") if int(img_meta["channels"]) == 3 else img.convert("L")
             img_arr = np.asarray(raw_img)
-        with (split_dir / entry["annotation"]).open("r", encoding="utf-8") as f:
-            ann = json.load(f)
 
-        gt_pts = [Point2D(x=p["x"], y=p["y"], id=idx) for idx, p in enumerate(ann["geometry"]["points"])]
-        w, h = int(ann["image_width"]), int(ann["image_height"])
+        gt_pts = [Point2D(x=float(p["x"]), y=float(p["y"]), id=idx) for idx, p in enumerate(ann["geometry"]["points"])]
+        gt_lines = ann["geometry"].get("lines", [])
+        w, h = int(img_meta["width"]), int(img_meta["height"])
         diag = math.hypot(w, h)
         cmap = None if img_arr.ndim == 3 else "gray"
 
@@ -492,8 +728,11 @@ class TrainingMonitorApp:
         axes[0].set_title("1. Original Input", fontsize=9)
 
         axes[1].imshow(img_arr, cmap=cmap, vmin=0, vmax=255)
-        axes[1].scatter([p.x for p in gt_pts], [p.y for p in gt_pts], c="lime", s=60, marker="+", linewidths=1.5)
-        axes[1].set_title(f"2. Ground Truth ({len(gt_pts)} pts)", fontsize=9)
+        for ln in gt_lines:
+            axes[1].plot([ln["x1"], ln["x2"]], [ln["y1"], ln["y2"]], color="cyan", linestyle="--", linewidth=1.0)
+        if gt_pts:
+            axes[1].scatter([p.x for p in gt_pts], [p.y for p in gt_pts], c="lime", s=60, marker="+", linewidths=1.5)
+        axes[1].set_title(f"2. Ground Truth ({len(gt_pts)} pts, {len(gt_lines)} ln)", fontsize=9)
 
         if predictor is not None:
             res = predictor.predict(raw_img)
@@ -512,15 +751,25 @@ class TrainingMonitorApp:
                 status_text = f"FAILED (FN={len(unmatched_gt)}, FP={len(unmatched_pred)})"
 
             axes[2].imshow(heatmap, cmap="hot", vmin=0.0, vmax=1.0)
-            axes[2].set_title(f"3. Heatmap (top={top_conf:.2f})", fontsize=9)
+            if "line_mask" in res and gt_lines and not gt_pts:
+                axes[2].imshow(res["line_mask"], cmap="hot", vmin=0.0, vmax=1.0)
+                axes[2].set_title(f"3. Pred Line Mask (max={float(res['line_mask'].max()):.2f})", fontsize=9)
+            else:
+                axes[2].set_title(f"3. Heatmap (top={top_conf:.2f})", fontsize=9)
 
             axes[3].imshow(img_arr, cmap=cmap, vmin=0, vmax=255)
-            axes[3].scatter([p.x for p in gt_pts], [p.y for p in gt_pts], c="lime", s=60, marker="+", label="GT")
+            if "line_mask" in res and gt_lines:
+                axes[3].imshow(res["line_mask"], cmap="Reds", alpha=0.45, vmin=0.0, vmax=1.0)
+            for ln in gt_lines:
+                axes[3].plot([ln["x1"], ln["x2"]], [ln["y1"], ln["y2"]], color="cyan", linestyle="--", linewidth=0.9)
+            if gt_pts:
+                axes[3].scatter([p.x for p in gt_pts], [p.y for p in gt_pts], c="lime", s=60, marker="+", label="GT")
             if pred_pts:
                 axes[3].scatter([p.x for p in pred_pts], [p.y for p in pred_pts], c="red", s=50, marker="x", label="Pred")
             for gi, pi, _dist in matches:
                 axes[3].plot([gt_pts[gi].x, pred_pts[pi].x], [gt_pts[gi].y, pred_pts[pi].y], color="yellow", linewidth=1.1)
-            axes[3].legend(loc="upper right", fontsize=7)
+            if gt_pts or pred_pts:
+                axes[3].legend(loc="upper right", fontsize=7)
             axes[3].set_title(f"4. Overlay ({status_text})", fontsize=9)
 
             self.pred_detail_var.set(
@@ -572,7 +821,14 @@ class TrainingMonitorApp:
     def _validate_dataset_split(self) -> None:
         split_dir = self._get_dataset_root() / self.ds_split_var.get()
         try:
-            report = validate_split_directory(split_dir, expected_count=1)
+            manifest_path = split_dir / "manifest.json"
+            with manifest_path.open("r", encoding="utf-8") as f:
+                manifest = json.load(f)
+            if str(manifest.get("schema_version", "1.0")) == "2.0":
+                cfg_arg = self.config if "collection" in self.config else None
+                report = validate_split_v2(split_dir, cfg=cfg_arg)
+            else:
+                report = validate_split_directory(split_dir, expected_count=1)
             self.ds_status_var.set(
                 f"Validation: {report['valid_samples']}/{report['total_samples']} valid | "
                 f"Failed/Missing: {report['failed_samples']}"
@@ -591,36 +847,44 @@ class TrainingMonitorApp:
         entry = self._ds_entries[self._ds_index]
         split_dir = self._get_dataset_root() / self.ds_split_var.get()
 
+        ann = load_annotation_unified(split_dir / entry["annotation"])
+        img_meta = ann["image"]
         with Image.open(split_dir / entry["image"]) as img:
-            raw_img = img.convert("L")
+            raw_img = img.convert("RGB") if int(img_meta["channels"]) == 3 else img.convert("L")
             arr = np.asarray(raw_img)
-        with (split_dir / entry["annotation"]).open("r", encoding="utf-8") as f:
-            ann = json.load(f)
+        cmap = None if arr.ndim == 3 else "gray"
 
-        pts = [Point2D(x=p["x"], y=p["y"], id=p["id"]) for p in ann["geometry"]["points"]]
-        in_bounds = points_within_bounds(pts, ann["image_width"], ann["image_height"])
+        pts = [Point2D(x=float(p["x"]), y=float(p["y"]), id=i) for i, p in enumerate(ann["geometry"]["points"])]
+        lines = ann["geometry"].get("lines", [])
+        in_bounds = points_within_bounds(pts, int(img_meta["width"]), int(img_meta["height"]))
 
         ax1 = self.fig_ds.add_subplot(1, 2, 1)
-        ax1.imshow(arr, cmap="gray", vmin=0, vmax=255)
+        ax1.imshow(arr, cmap=cmap, vmin=0, vmax=255)
+        for ln in lines:
+            ax1.plot([ln["x1"], ln["x2"]], [ln["y1"], ln["y2"]], color="cyan", linestyle="--", linewidth=1.0)
+            ax1.scatter([ln["x1"], ln["x2"]], [ln["y1"], ln["y2"]], c="dodgerblue", s=16, marker="o")
         for pt in pts:
             ax1.scatter([pt.x], [pt.y], c="lime", s=70, marker="+", linewidths=1.5)
-        ax1.set_title(f"Original + Annotation (in_bounds={in_bounds})", fontsize=9)
+        ax1.set_title(
+            f"Original + GT ({len(pts)} pts, {len(lines)} lines, in_bounds={in_bounds})",
+            fontsize=9,
+        )
         ax1.axis("off")
 
         ax2 = self.fig_ds.add_subplot(1, 2, 2)
         if self.ds_aug_preview_var.get():
-            aug_img = apply_augmentation(
+            aug_img = apply_degradation_v2(
                 raw_img,
                 {"enabled": True, "blur_sigma": self.ds_blur_var.get(), "noise_std": self.ds_noise_var.get()},
                 seed=int(ann.get("seed", 0)),
             )
-            ax2.imshow(np.asarray(aug_img), cmap="gray", vmin=0, vmax=255)
+            ax2.imshow(np.asarray(aug_img), cmap=cmap, vmin=0, vmax=255)
             ax2.set_title(
                 f"Augmentation Preview (blur={self.ds_blur_var.get():.1f}, noise={self.ds_noise_var.get():.1f})",
                 fontsize=9,
             )
         else:
-            ax2.imshow(arr, cmap="gray", vmin=0, vmax=255)
+            ax2.imshow(arr, cmap=cmap, vmin=0, vmax=255)
             ax2.set_title("Augmentation Preview (Disabled)", fontsize=9)
         ax2.axis("off")
 

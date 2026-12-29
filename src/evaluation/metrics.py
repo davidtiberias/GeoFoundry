@@ -26,6 +26,21 @@ def evaluate_single_point_batch(
     for i, sample_id in enumerate(sample_ids):
         heatmap = pred_heatmaps[i]
         pred_x, pred_y, conf = extract_peak_coordinate(heatmap)
+        if len(gt_points[i]) == 0:
+            detected = conf >= confidence_threshold
+            records.append(
+                {
+                    "sample_id": str(sample_id),
+                    "status": "FAILED" if detected else "PASSED",
+                    "failure_category": "false_positive" if detected else None,
+                    "ground_truth": [],
+                    "prediction": [round(pred_x, 3), round(pred_y, 3)] if detected else [],
+                    "localization_error": 0.0,
+                    "confidence": round(conf, 4),
+                    "detected": detected,
+                }
+            )
+            continue
         gt_x, gt_y = float(gt_points[i][0][0]), float(gt_points[i][0][1])
 
         gt_pt = Point2D(x=gt_x, y=gt_y, id=0)

@@ -9,6 +9,7 @@ from PIL import Image
 import torch
 from torch.utils.data import Dataset
 
+from src.data.v2_generator import load_annotation_unified
 from src.geometry.point import Point2D, generate_gaussian_heatmap
 
 
@@ -45,16 +46,21 @@ class GeoPointDataset(Dataset):
                 arr = np.asarray(img.convert("L"), dtype=np.float32) / 255.0    # (H, W)
                 img_tensor = torch.from_numpy(1.0 - arr).unsqueeze(0)           # (1, H, W)
 
-        with ann_path.open("r", encoding="utf-8") as f:
-            ann = json.load(f)
-
-        width = int(ann["image_width"])
-        height = int(ann["image_height"])
-        points = [Point2D(x=p["x"], y=p["y"], id=idx_i) for idx_i, p in enumerate(ann["geometry"]["points"])]
+        ann = load_annotation_unified(ann_path)
+        width = int(ann["image"]["width"])
+        height = int(ann["image"]["height"])
+        points = [
+            Point2D(x=float(p["x"]), y=float(p["y"]), id=idx_i)
+            for idx_i, p in enumerate(ann["geometry"]["points"])
+        ]
         heatmap = generate_gaussian_heatmap(points, width=width, height=height, sigma=self.heatmap_sigma)
 
         target_tensor = torch.from_numpy(heatmap).unsqueeze(0)  # (1, H, W)
-        gt_coords = torch.tensor([[pt.x, pt.y] for pt in points], dtype=torch.float32)
+        gt_coords = (
+            torch.tensor([[pt.x, pt.y] for pt in points], dtype=torch.float32)
+            if points
+            else torch.zeros((0, 2), dtype=torch.float32)
+        )
         return {
             "sample_id": entry["sample_id"],
             "image": img_tensor,

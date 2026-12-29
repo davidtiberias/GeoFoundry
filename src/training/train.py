@@ -2,6 +2,7 @@
 
 import csv
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -23,13 +24,28 @@ from src.utils.logging import get_logger
 from src.utils.seed import set_global_seed
 
 
-def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
-    """Write JSON atomically via temp file + replace so readers never see partial files."""
+def _write_json_atomic(path: Path, payload: Dict[str, Any], retries: int = 10) -> None:
+    """Write JSON atomically with retry/backoff to survive transient Windows reader locks."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     with tmp_path.open("w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
-    tmp_path.replace(path)
+    for attempt in range(retries):
+        try:
+            tmp_path.replace(path)
+            return
+        except PermissionError:
+            if attempt == retries - 1:
+                # Never crash a training run because the GUI briefly locked status.json
+                try:
+                    with path.open("w", encoding="utf-8") as f:
+                        json.dump(payload, f, indent=2)
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                return
+            time.sleep(0.03 * (attempt + 1))
 
 
 def _read_control_command(control_path: Path) -> Optional[str]:
@@ -65,11 +81,97 @@ def _load_existing_metrics(metrics_path: Path) -> List[Dict[str, Any]]:
     return rows
 
 
+def normalize_training_config(config: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize either a v1 config or a v2 dataset config (D01-D08) for training/monitoring."""
+    if "collection" not in config:
+        return config
+
+    col = config["collection"]
+    cfg_id = str(col["config_id"])
+    res = config.get("resolution", {})
+    channels = int(res.get("channels", 3))
+    geom = config.get("geometry", {})
+    pts_cfg = geom.get("points", {})
+    count_cfg = pts_cfg.get("count", {"min": 1, "max": 1})
+    max_pts = int(count_cfg["max"]) if isinstance(count_cfg, dict) else int(count_cfg)
+    geom_type = "point_collection" if max_pts > 1 else "point"
+    seed_base = int(config.get("splits", {}).get("training", {}).get("seed_base", 12345))
+
+    return {
+        **config,
+        "experiment": config.get(
+            "experiment",
+            {
+                "id": f"{cfg_id.lower()}_experiment_001",
+                "stage": col.get("milestone", "M01"),
+                "name": f"v2_{cfg_id.lower()}",
+                "hypothesis": f"Train GeoMind on v2 dataset {cfg_id}.",
+                "seed": seed_base,
+                "output_dir": f"experiments/v2/{cfg_id}/experiment_001",
+            },
+        ),
+        "dataset": config.get(
+            "dataset",
+            {
+                "name": f"{col['name']}_{cfg_id}",
+                "stage": col.get("milestone", "M01"),
+                "root_dir": f"{col['root_dir']}/{cfg_id}",
+                "resolution": res,
+                "geometry": {"type": geom_type},
+            },
+        ),
+        "model": config.get(
+            "model",
+            {
+                "name": f"geomind_{cfg_id.lower()}_001",
+                "in_channels": channels,
+                "base_channels": 16,
+                "heatmap_sigma": 2.5,
+            },
+        ),
+        "training": config.get(
+            "training",
+            {
+                "device": "auto",
+                "epochs": 20,
+                "batch_size": 32,
+                "learning_rate": 0.001,
+                "weight_decay": 0.0001,
+                "keep_best_k": 3,
+                "num_workers": 0,
+                "deterministic": True,
+            },
+        ),
+        "evaluation": config.get(
+            "evaluation",
+            {
+                "confidence_threshold": 0.35 if geom_type == "point_collection" else 0.3,
+                "tolerance_px": 2.0,
+                "min_peak_distance": 5,
+                "max_failure_cases": 50,
+                "max_visual_diagnostics": 12,
+            },
+        ),
+    }
+
+
+def resolve_device(requested: str = "auto") -> str:
+    """Resolve 'auto'/'cuda'/'cpu' into an available PyTorch device string."""
+    req = str(requested).lower()
+    if req == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    if req.startswith("cuda") and not torch.cuda.is_available():
+        return "cpu"
+    return req
+
+
 def train_stage_01(
     config: Dict[str, Any],
     resume_from: Optional[Path] = None,
+    init_from: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Execute or resume a Stage 01 / 01B training experiment with top-K checkpoints."""
+    """Execute or resume a Stage 01 / 01B / v2 point training experiment with top-K checkpoints."""
+    config = normalize_training_config(config)
     exp_cfg = config["experiment"]
     ds_cfg = config["dataset"]
     model_cfg = config["model"]
@@ -112,11 +214,12 @@ def train_stage_01(
         collate_fn=collate_geopoint_batch,
     )
 
-    device = str(train_cfg.get("device", "cpu"))
+    device = resolve_device(train_cfg.get("device", "auto"))
     model = PointDetector(
         in_channels=in_channels,
         base_channels=int(model_cfg.get("base_channels", 16)),
     ).to(device)
+    logger.info("Using device: %s", device)
 
     criterion = HeatmapMSELoss()
     optimizer = torch.optim.Adam(
@@ -143,6 +246,18 @@ def train_stage_01(
     prev_elapsed_sec = 0.0
     history: List[Dict[str, Any]] = []
     resumed = False
+
+    if init_from is not None and resume_from is None:
+        init_path = Path(init_from)
+        if init_path.exists():
+            init_ckpt = load_training_checkpoint(init_path, model=model, optimizer=None, device=device)
+            logger.info(
+                "Initialized model weights from %s (source epoch %s); starting fresh optimizer at epoch 1.",
+                init_path,
+                init_ckpt.get("epoch", "?"),
+            )
+        else:
+            logger.warning("Init checkpoint %s not found; training from scratch.", init_path)
 
     if resume_from is not None:
         resume_path = Path(resume_from)
@@ -183,6 +298,7 @@ def train_stage_01(
             status_path,
             {
                 "status": state,
+                "pid": os.getpid(),
                 "experiment_id": exp_cfg["id"],
                 "stage": exp_cfg["stage"],
                 "epoch": epoch_idx,

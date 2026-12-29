@@ -11,8 +11,23 @@ from src.utils.seed import set_global_seed
 
 
 def test_dataset_generation_is_deterministic():
-    cfg = load_config("configs/stage_01.yaml")
-    ds_cfg = cfg["dataset"]
+    ds_cfg = {
+        "name": "single_point_test",
+        "stage": 1,
+        "resolution": {"width": 128, "height": 128},
+        "geometry": {
+            "type": "point",
+            "count": 1,
+            "position": {"random": True, "margin": 8, "subpixel": True},
+            "radius": {"min": 1.0, "max": 4.0},
+        },
+        "rendering": {
+            "background": 255,
+            "foreground": {"min": 0, "max": 40},
+            "antialiasing": True,
+            "supersampling": 4,
+        },
+    }
 
     spec_a = generate_single_point_spec("s01_000001", ds_cfg, sample_seed=999)
     spec_b = generate_single_point_spec("s01_000001", ds_cfg, sample_seed=999)

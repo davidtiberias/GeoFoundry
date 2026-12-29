@@ -53,17 +53,53 @@ def test_top_k_keeps_only_best_3_and_mirrors_best_model(tmp_path: Path):
 
 
 def test_interrupt_and_resume_preserves_history_and_caps_best_3(tmp_path: Path):
-    cfg = copy.deepcopy(load_config("configs/stage_01.yaml"))
+    ds_cfg = {
+        "name": "single_point_resume_test",
+        "stage": 1,
+        "resolution": {"width": 128, "height": 128},
+        "geometry": {
+            "type": "point",
+            "count": 1,
+            "position": {"random": True, "margin": 8, "subpixel": True},
+            "radius": {"min": 1.0, "max": 4.0},
+        },
+        "rendering": {
+            "background": 255,
+            "foreground": {"min": 0, "max": 40},
+            "antialiasing": True,
+            "supersampling": 4,
+        },
+    }
     ds_root = tmp_path / "ds"
-    generate_split("training", count=8, base_seed=100000, dataset_cfg=cfg["dataset"], root_dir=ds_root)
-    generate_split("validation", count=4, base_seed=200000, dataset_cfg=cfg["dataset"], root_dir=ds_root)
+    generate_split("training", count=8, base_seed=100000, dataset_cfg=ds_cfg, root_dir=ds_root)
+    generate_split("validation", count=4, base_seed=200000, dataset_cfg=ds_cfg, root_dir=ds_root)
 
     exp_dir = tmp_path / "exp"
-    cfg["dataset"]["root_dir"] = str(ds_root)
-    cfg["experiment"]["output_dir"] = str(exp_dir)
-    cfg["model"]["base_channels"] = 4
-    cfg["training"]["batch_size"] = 4
-    cfg["training"]["keep_best_k"] = 3
+    cfg = {
+        "experiment": {
+            "id": "resume_test",
+            "stage": 1,
+            "hypothesis": "test resume",
+            "seed": 12345,
+            "output_dir": str(exp_dir),
+        },
+        "dataset": {
+            **ds_cfg,
+            "root_dir": str(ds_root),
+        },
+        "model": {"in_channels": 1, "base_channels": 4, "heatmap_sigma": 2.5},
+        "training": {
+            "device": "cpu",
+            "epochs": 2,
+            "batch_size": 4,
+            "learning_rate": 0.001,
+            "weight_decay": 0.0001,
+            "keep_best_k": 3,
+            "num_workers": 0,
+            "deterministic": True,
+        },
+        "evaluation": {"confidence_threshold": 0.3, "tolerance_px": 2.0},
+    }
 
     # Phase 1: run 2 epochs
     cfg["training"]["epochs"] = 2

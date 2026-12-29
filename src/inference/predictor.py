@@ -1,4 +1,4 @@
-"""Independent checkpoint-driven GeometryPredictor for Stage 01 & 01B inference."""
+"""Independent checkpoint-driven GeometryPredictor for PointDetector and MultiHeadGeoDetector."""
 
 from pathlib import Path
 from typing import Any, Dict, Union
@@ -8,8 +8,8 @@ from PIL import Image
 import torch
 
 from src.geometry.point import extract_multi_peaks, extract_peak_coordinate
+from src.models.multi_head_detector import MultiHeadGeoDetector
 from src.models.point_detector import PointDetector
-from src.training.checkpoint import load_checkpoint
 
 
 class GeometryPredictor:
@@ -32,8 +32,21 @@ class GeometryPredictor:
         self.confidence_threshold = confidence_threshold
         self.multi_point = multi_point
         self.min_peak_distance = min_peak_distance
-        self.model = PointDetector(in_channels=self.in_channels, base_channels=base_channels)
-        load_checkpoint(Path(checkpoint_path), self.model, device=device)
+
+        ckpt = torch.load(Path(checkpoint_path), map_location=device, weights_only=False)
+        state = ckpt.get("model_state_dict", ckpt)
+        self.is_multi_head = any(k.startswith("line_head.") for k in state.keys())
+
+        if self.is_multi_head:
+            self.model: torch.nn.Module = MultiHeadGeoDetector(
+                in_channels=self.in_channels, base_channels=base_channels
+            )
+        else:
+            self.model = PointDetector(in_channels=self.in_channels, base_channels=base_channels)
+
+        self.model.load_state_dict(state)
+        self.model.to(device)
+        self.model.eval()
 
     def preprocess(self, image: Union[str, Path, Image.Image]) -> torch.Tensor:
         """Convert PIL Image or path into normalized inverted tensor (1, C, H, W)."""
@@ -53,10 +66,19 @@ class GeometryPredictor:
 
     @torch.no_grad()
     def predict(self, image: Union[str, Path, Image.Image]) -> Dict[str, Any]:
-        """Run inference and return raw heatmap + unified prediction schema."""
+        """Run inference and return raw heatmaps + unified prediction schema."""
         tensor = self.preprocess(image)
-        heatmap_tensor = self.model(tensor)
-        heatmap = heatmap_tensor.squeeze(0).squeeze(0).cpu().numpy()
+        if self.is_multi_head:
+            out = self.model(tensor)
+            heatmap = out["point_heatmap"].squeeze(0).squeeze(0).cpu().numpy()
+            line_mask = out["line_mask"].squeeze(0).squeeze(0).cpu().numpy()
+            endpoint_hm = out["endpoint_heatmap"].squeeze(0).squeeze(0).cpu().numpy()
+            res = self.postprocess(heatmap)
+            res["line_mask"] = line_mask
+            res["endpoint_heatmap"] = endpoint_hm
+            return res
+
+        heatmap = self.model(tensor).squeeze(0).squeeze(0).cpu().numpy()
         return self.postprocess(heatmap)
 
     def postprocess(self, heatmap: np.ndarray) -> Dict[str, Any]:

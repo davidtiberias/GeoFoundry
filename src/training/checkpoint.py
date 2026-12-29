@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import shutil
+import time
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -31,7 +32,14 @@ def save_checkpoint(
 
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     torch.save(payload, tmp_path)
-    tmp_path.replace(path)
+    for attempt in range(10):
+        try:
+            tmp_path.replace(path)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 def load_checkpoint(path: Path, model: nn.Module, device: str = "cpu") -> Dict[str, Any]:
@@ -67,13 +75,27 @@ def _write_leaderboard_atomic(path: Path, entries: List[Dict[str, Any]]) -> None
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     with tmp_path.open("w", encoding="utf-8") as f:
         json.dump({"best_checkpoints": entries}, f, indent=2)
-    tmp_path.replace(path)
+    for attempt in range(10):
+        try:
+            tmp_path.replace(path)
+            return
+        except PermissionError:
+            if attempt == 9:
+                return
+            time.sleep(0.03 * (attempt + 1))
 
 
 def _atomic_copy(src: Path, dst: Path) -> None:
     tmp_dst = dst.with_suffix(dst.suffix + ".tmp")
     shutil.copy2(src, tmp_dst)
-    tmp_dst.replace(dst)
+    for attempt in range(10):
+        try:
+            tmp_dst.replace(dst)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 def update_top_k_checkpoints(
