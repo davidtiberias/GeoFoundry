@@ -1,0 +1,8 @@
+# GeoFoundry Stage 01 Research Stack
+# Core dependencies (intentionally minimal; OpenCV/SciPy/Gradio postponed to later stages)
+torch>=2.0.0
+numpy>=1.24.0
+pillow>=10.0.0
+matplotlib>=3.7.0
+pyyaml>=6.0
+pytest>=7.0.0

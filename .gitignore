@@ -1,0 +1,18 @@
+# Virtual environment & Python caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Generated datasets & experiment artifacts (kept separate from source history)
+datasets/generated/
+datasets/validation/
+datasets/test/
+experiments/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
