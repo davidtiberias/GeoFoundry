@@ -1,6 +1,6 @@
 """Multi-head training loop for GeoMind (shared encoder + point_head + line_head).
 
-Supports single v2 configs (D01-D08) AND joint multi-dataset replay (ALL_D01_D08)
+Supports single v2 configs (D01-D10) AND joint multi-dataset replay (ALL.yaml)
 using per-sample active_heads loss masking so point-only, line-only, and mixed
 samples never erase each other's heads.
 """

@@ -1,20 +1,20 @@
 schema_version: "2.0"
 
 experiment:
-  id: all_d01_d08_experiment_001
-  stage: M03
-  name: v2_all_d01_d08_joint_replay
+  id: all_experiment_001
+  stage: M04
+  name: v2_all_joint_replay
   hypothesis: >
-    Joint multi-head replay training across all D01-D08 configs with per-sample
-    active_heads loss masking preserves both dot and line detection simultaneously
+    Joint multi-head replay training across all D01-D10 configs with per-sample
+    active_heads loss masking preserves dot, line, and grid detection simultaneously
     without catastrophic forgetting.
   seed: 34567
-  output_dir: experiments/v2/ALL_D01_D08/experiment_001
+  output_dir: experiments/v2/ALL/experiment_001
 
 dataset:
   name: geofoundry_v2_001_all
-  stage: M03
-  root_dir: datasets/generated/geofoundry_v2_001/D08
+  stage: M04
+  root_dir: datasets/generated/geofoundry_v2_001/D10
   dataset_roots:
     - datasets/generated/geofoundry_v2_001/D01
     - datasets/generated/geofoundry_v2_001/D02
@@ -24,6 +24,8 @@ dataset:
     - datasets/generated/geofoundry_v2_001/D06
     - datasets/generated/geofoundry_v2_001/D07
     - datasets/generated/geofoundry_v2_001/D08
+    - datasets/generated/geofoundry_v2_001/D09
+    - datasets/generated/geofoundry_v2_001/D10
   resolution:
     width: 128
     height: 128
