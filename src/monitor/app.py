@@ -18,6 +18,8 @@ from src.data.v2_generator import load_annotation_unified
 from src.data.v2_renderer import apply_degradation_v2
 from src.data.v2_validator import validate_split_v2
 from src.data.validator import validate_split_directory
+from src.evaluation.line_metrics import compute_dice, compute_mask_iou
+from src.geometry.line import LineSegment2D, generate_line_mask_heatmap
 from src.geometry.point import Point2D, euclidean_distance, match_points_one_to_one, points_within_bounds
 from src.inference.predictor import GeometryPredictor
 from src.monitor.comm import ExperimentReader, TrainingController, get_system_stats
@@ -690,22 +692,34 @@ class TrainingMonitorApp:
         ckpt = self.checkpoint_path_var.get()
         if not ckpt or not Path(ckpt).exists():
             return None
-        if self._predictor_cache is None or self._predictor_ckpt != ckpt:
-            model_cfg = self.config.get("model", {})
-            ds_cfg = self.config.get("dataset", {})
-            eval_cfg = self.config.get("evaluation", {})
-            is_multi = str(ds_cfg.get("geometry", {}).get("type", "point")) == "point_collection"
-            in_ch = int(model_cfg.get("in_channels", ds_cfg.get("resolution", {}).get("channels", 1)))
+        ds_cfg = self.config.get("dataset", {})
+        eval_cfg = self.config.get("evaluation", {})
+        try:
+            conf_thresh = float(self.conf_threshold_var.get())
+        except (ValueError, AttributeError):
+            conf_thresh = float(eval_cfg.get("confidence_threshold", 0.35))
+        try:
+            min_peak_dist = int(self.min_peak_dist_var.get())
+        except (ValueError, AttributeError):
+            min_peak_dist = int(eval_cfg.get("min_peak_distance", 5))
+
+        geom_type = str(ds_cfg.get("geometry", {}).get("type", "point"))
+        # Always use multi-peak NMS unless explicitly viewing a single-point-only config
+        is_multi = geom_type != "point"
+        cache_key = (ckpt, conf_thresh, min_peak_dist, is_multi)
+
+        if self._predictor_cache is None or self._predictor_ckpt != cache_key:
+            # Let GeometryPredictor auto-detect architecture, in_channels, and base_channels from checkpoint
             self._predictor_cache = GeometryPredictor(
                 checkpoint_path=ckpt,
                 device="cpu",
-                in_channels=in_ch,
-                base_channels=int(model_cfg.get("base_channels", 16)),
-                confidence_threshold=float(eval_cfg.get("confidence_threshold", 0.3)),
-                multi_point=is_multi,
-                min_peak_distance=int(eval_cfg.get("min_peak_distance", 5)),
+                confidence_threshold=conf_thresh,
+                multi_point=None if is_multi else False,
+                min_peak_distance=min_peak_dist,
             )
-            self._predictor_ckpt = ckpt
+            if is_multi:
+                self._predictor_cache.multi_point = True
+            self._predictor_ckpt = cache_key
         return self._predictor_cache
 
     def _render_current_prediction(self) -> None:
@@ -748,27 +762,50 @@ class TrainingMonitorApp:
             res = predictor.predict(raw_img)
             heatmap = res["heatmap"]
             pred_pts = [Point2D(x=p["x"], y=p["y"], id=p["id"]) for p in res["points"]]
-            tol = float(self.config.get("evaluation", {}).get("tolerance_px", 2.0))
+            try:
+                tol = float(self.tolerance_px_var.get())
+            except (ValueError, AttributeError):
+                tol = float(self.config.get("evaluation", {}).get("tolerance_px", 2.0))
 
             matches, unmatched_gt, unmatched_pred = match_points_one_to_one(gt_pts, pred_pts, tolerance_px=tol)
             mean_err = float(np.mean([m[2] for m in matches])) if matches else 0.0
             err_norm = mean_err / diag
             top_conf = res["raw_peak"]["confidence"]
+            pts_ok = (len(unmatched_gt) == 0 and len(unmatched_pred) == 0)
 
-            if len(unmatched_gt) == 0 and len(unmatched_pred) == 0:
+            has_line_head = "line_mask" in res
+            line_iou: Optional[float] = None
+            line_dice: Optional[float] = None
+            line_ok = True
+            if has_line_head:
+                segs = [
+                    LineSegment2D(x1=float(l["x1"]), y1=float(l["y1"]), x2=float(l["x2"]), y2=float(l["y2"]), id=str(l["id"]))
+                    for l in gt_lines
+                ]
+                gt_line_mask = generate_line_mask_heatmap(segs, width=w, height=h, sigma=1.5)
+                line_iou = compute_mask_iou(res["line_mask"], gt_line_mask, threshold=0.5)
+                line_dice = compute_dice(res["line_mask"], gt_line_mask, threshold=0.5)
+                line_ok = line_iou >= 0.7
+
+            if gt_pts and gt_lines and has_line_head:
+                status_text = "PASSED" if (pts_ok and line_ok) else "FAILED"
+            elif gt_lines and has_line_head:
+                status_text = f"PASSED (IoU={line_iou:.2f})" if line_ok else f"FAILED (IoU={line_iou:.2f})"
+            elif pts_ok:
                 status_text = "PASSED"
             else:
                 status_text = f"FAILED (FN={len(unmatched_gt)}, FP={len(unmatched_pred)})"
 
-            axes[2].imshow(heatmap, cmap="hot", vmin=0.0, vmax=1.0)
-            if "line_mask" in res and gt_lines and not gt_pts:
+            if has_line_head and gt_lines and not gt_pts:
                 axes[2].imshow(res["line_mask"], cmap="hot", vmin=0.0, vmax=1.0)
                 axes[2].set_title(f"3. Pred Line Mask (max={float(res['line_mask'].max()):.2f})", fontsize=9)
             else:
-                axes[2].set_title(f"3. Heatmap (top={top_conf:.2f})", fontsize=9)
+                axes[2].imshow(heatmap, cmap="hot", vmin=0.0, vmax=1.0)
+                axes[2].set_title(f"3. Point Heatmap (top={top_conf:.2f})", fontsize=9)
 
             axes[3].imshow(img_arr, cmap=cmap, vmin=0, vmax=255)
-            if "line_mask" in res and gt_lines:
+            # Always display line mask for multi-head models so FP lines on dot-only images stay visible
+            if has_line_head and (gt_lines or res.get("line_active_pixels", 0) > 0):
                 axes[3].imshow(res["line_mask"], cmap="Reds", alpha=0.45, vmin=0.0, vmax=1.0)
             for ln in gt_lines:
                 axes[3].plot([ln["x1"], ln["x2"]], [ln["y1"], ln["y2"]], color="cyan", linestyle="--", linewidth=0.9)
@@ -776,17 +813,23 @@ class TrainingMonitorApp:
                 axes[3].scatter([p.x for p in gt_pts], [p.y for p in gt_pts], c="lime", s=60, marker="+", label="GT")
             if pred_pts:
                 axes[3].scatter([p.x for p in pred_pts], [p.y for p in pred_pts], c="red", s=50, marker="x", label="Pred")
+            ep_preds = res.get("endpoints", [])
+            if ep_preds and gt_lines:
+                axes[3].scatter([e["x"] for e in ep_preds], [e["y"] for e in ep_preds], c="orange", s=24, marker="D", label="EP")
             for gi, pi, _dist in matches:
                 axes[3].plot([gt_pts[gi].x, pred_pts[pi].x], [gt_pts[gi].y, pred_pts[pi].y], color="yellow", linewidth=1.1)
-            if gt_pts or pred_pts:
+            if gt_pts or pred_pts or (ep_preds and gt_lines):
                 axes[3].legend(loc="upper right", fontsize=7)
             axes[3].set_title(f"4. Overlay ({status_text})", fontsize=9)
 
-            self.pred_detail_var.set(
-                f"{entry['sample_id']} | GT={len(gt_pts)} Pred={len(pred_pts)} | "
-                f"Matched={len(matches)} MeanErr={mean_err:.2f}px (norm={err_norm:.4f}) | "
-                f"FP={len(unmatched_pred)} FN={len(unmatched_gt)}"
+            detail = (
+                f"{entry['sample_id']} | [{res.get('architecture', '?')}] "
+                f"Pts GT={len(gt_pts)} Pred={len(pred_pts)} Matched={len(matches)} "
+                f"Err={mean_err:.2f}px (norm={err_norm:.4f}) FP={len(unmatched_pred)} FN={len(unmatched_gt)}"
             )
+            if has_line_head and line_iou is not None and line_dice is not None:
+                detail += f" | Line IoU={line_iou:.3f} Dice={line_dice:.3f} EP={len(ep_preds)}"
+            self.pred_detail_var.set(detail)
         else:
             axes[2].text(0.5, 0.5, "No Checkpoint\nLoaded", ha="center", va="center")
             axes[2].set_title("3. Heatmap", fontsize=9)

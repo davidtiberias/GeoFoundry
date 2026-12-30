@@ -12,8 +12,9 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
-from torch.utils.data import ConcatDataset, DataLoader, Dataset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset, WeightedRandomSampler
 
+from src.data.packed_dataset import PACKED_FILENAME, PackedGeoV2Dataset
 from src.data.v2_dataset import GeoV2Dataset, collate_geov2_batch
 from src.evaluation.line_metrics import evaluate_line_mask_batch, summarize_line_metrics
 from src.evaluation.metrics import evaluate_multi_point_batch, summarize_multi_point_metrics
@@ -105,24 +106,63 @@ def _masked_multihead_loss(
     return total_loss, pt_loss_val, ln_loss_val
 
 
+def _load_one_split(
+    split_dir: Path,
+    in_channels: int,
+    sigma: float,
+    use_packed: bool,
+    randomize_feed: bool,
+) -> Dataset:
+    packed_path = split_dir / PACKED_FILENAME
+    if use_packed and packed_path.exists():
+        return PackedGeoV2Dataset(
+            packed_path,
+            in_channels=in_channels,
+            point_sigma=sigma,
+            randomize_feed=randomize_feed,
+        )
+    return GeoV2Dataset(
+        split_dir,
+        in_channels=in_channels,
+        point_sigma=sigma,
+        randomize_feed=randomize_feed,
+    )
+
+
 def _build_split_dataset(
     ds_cfg: Dict[str, Any],
     split_name: str,
     in_channels: int,
     sigma: float,
-) -> Dataset:
+    use_packed: bool = True,
+    randomize_feed: bool = False,
+) -> Tuple[Dataset, List[int]]:
     roots = ds_cfg.get("dataset_roots")
     if roots:
         parts = []
+        lengths: List[int] = []
         for r in roots:
             split_dir = Path(r) / split_name
-            if (split_dir / "manifest.json").exists():
-                parts.append(GeoV2Dataset(split_dir, in_channels=in_channels, point_sigma=sigma))
+            if (split_dir / PACKED_FILENAME).exists() or (split_dir / "manifest.json").exists():
+                ds = _load_one_split(split_dir, in_channels, sigma, use_packed, randomize_feed)
+                parts.append(ds)
+                lengths.append(len(ds))
         if not parts:
             raise FileNotFoundError(f"No valid '{split_name}' splits found in dataset_roots: {roots}")
-        return ConcatDataset(parts) if len(parts) > 1 else parts[0]
+        return (ConcatDataset(parts) if len(parts) > 1 else parts[0]), lengths
 
-    return GeoV2Dataset(Path(ds_cfg["root_dir"]) / split_name, in_channels=in_channels, point_sigma=sigma)
+    ds = _load_one_split(Path(ds_cfg["root_dir"]) / split_name, in_channels, sigma, use_packed, randomize_feed)
+    return ds, [len(ds)]
+
+
+def _build_balanced_sampler(part_lengths: List[int]) -> Optional[WeightedRandomSampler]:
+    if len(part_lengths) <= 1:
+        return None
+    weights: List[float] = []
+    for n in part_lengths:
+        if n > 0:
+            weights.extend([1.0 / float(n)] * n)
+    return WeightedRandomSampler(weights=weights, num_samples=sum(part_lengths), replacement=True)
 
 
 @torch.no_grad()
@@ -187,12 +227,18 @@ def _validate_multihead(
         if ln_idxs:
             ln_preds = preds["line_mask"].squeeze(1).cpu().numpy()[ln_idxs]
             ln_tgts = gt_ln_m.squeeze(1).cpu().numpy()[ln_idxs]
+            ep_preds = preds["endpoint_heatmap"].squeeze(1).cpu().numpy()[ln_idxs]
+            gt_lines_sub = [batch["gt_lines"][i].numpy() for i in ln_idxs]
             sids_sub = [batch["sample_id"][i] for i in ln_idxs]
             ln_records.extend(
                 evaluate_line_mask_batch(
                     pred_masks=ln_preds,
                     target_masks=ln_tgts,
                     sample_ids=sids_sub,
+                    pred_endpoints=ep_preds,
+                    gt_lines_list=gt_lines_sub,
+                    endpoint_threshold=conf_thresh,
+                    min_peak_distance=min_peak_dist,
                 )
             )
 
@@ -263,13 +309,38 @@ def train_v2_multihead(
     in_channels = int(model_cfg.get("in_channels", ds_cfg.get("resolution", {}).get("channels", 3)))
     sigma = float(model_cfg.get("heatmap_sigma", 2.5))
 
-    train_ds = _build_split_dataset(ds_cfg, "training", in_channels=in_channels, sigma=sigma)
-    val_ds = _build_split_dataset(ds_cfg, "validation", in_channels=in_channels, sigma=sigma)
+    use_packed = bool(train_cfg.get("use_packed", True))
+    randomize_feed = bool(train_cfg.get("randomize_feed", False))
+    balanced_sampling = bool(train_cfg.get("balanced_sampling", True))
+
+    train_ds, train_part_lengths = _build_split_dataset(
+        ds_cfg,
+        "training",
+        in_channels=in_channels,
+        sigma=sigma,
+        use_packed=use_packed,
+        randomize_feed=randomize_feed,
+    )
+    # Keep validation strictly unaugmented and deterministic
+    val_ds, _val_part_lengths = _build_split_dataset(
+        ds_cfg,
+        "validation",
+        in_channels=in_channels,
+        sigma=sigma,
+        use_packed=use_packed,
+        randomize_feed=False,
+    )
 
     batch_size = int(train_cfg["batch_size"])
     num_workers = int(train_cfg.get("num_workers", 0))
+    sampler = _build_balanced_sampler(train_part_lengths) if balanced_sampling else None
     train_loader = DataLoader(
-        train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, collate_fn=collate_geov2_batch
+        train_ds,
+        batch_size=batch_size,
+        shuffle=(sampler is None),
+        sampler=sampler,
+        num_workers=num_workers,
+        collate_fn=collate_geov2_batch,
     )
     val_loader = DataLoader(
         val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, collate_fn=collate_geov2_batch
@@ -280,14 +351,20 @@ def train_v2_multihead(
         in_channels=in_channels,
         base_channels=int(model_cfg.get("base_channels", 16)),
     ).to(device)
+    packed_active = (
+        isinstance(train_ds, PackedGeoV2Dataset)
+        or (isinstance(train_ds, ConcatDataset) and any(isinstance(p, PackedGeoV2Dataset) for p in train_ds.datasets))
+    )
     logger.info(
-        "MultiHeadGeoDetector | device=%s | train=%d val=%d | pts=%s lines=%s | replay=%s",
+        "MultiHeadGeoDetector | device=%s | train=%d val=%d | pts=%s lines=%s | packed=%s randomize=%s balanced=%s",
         device,
         len(train_ds),
         len(val_ds),
         supervise_points,
         supervise_lines,
-        bool(ds_cfg.get("dataset_roots")),
+        packed_active,
+        randomize_feed,
+        sampler is not None,
     )
 
     optimizer = torch.optim.Adam(
@@ -544,11 +621,30 @@ def train_v2_multihead(
                     keep_best_k,
                     [e["epoch"] for e in kept],
                 )
+                merged_records: Dict[str, Dict[str, Any]] = {}
+                for pr in val_out["point_records"]:
+                    merged_records[pr["sample_id"]] = dict(pr)
+                for lr in val_out["line_records"]:
+                    sid = lr["sample_id"]
+                    if sid in merged_records:
+                        pt_ok = merged_records[sid]["status"] == "PASSED"
+                        ln_ok = lr["status"] == "PASSED"
+                        merged_records[sid]["iou"] = lr["iou"]
+                        merged_records[sid]["dice"] = lr["dice"]
+                        if "ep_precision" in lr:
+                            merged_records[sid]["ep_precision"] = lr["ep_precision"]
+                            merged_records[sid]["ep_recall"] = lr["ep_recall"]
+                        merged_records[sid]["status"] = "PASSED" if (pt_ok and ln_ok) else "FAILED"
+                    else:
+                        merged_records[sid] = dict(lr)
+
                 _write_json_atomic(
                     exp_dir / "val_predictions.json",
                     {
                         "epoch": epoch,
-                        "records": val_out["point_records"] if val_out["point_records"] else val_out["line_records"],
+                        "records": list(merged_records.values()),
+                        "point_records": val_out["point_records"],
+                        "line_records": val_out["line_records"],
                     },
                 )
                 _emit_status("running", epoch)

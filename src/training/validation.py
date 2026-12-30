@@ -33,7 +33,7 @@ def validate_epoch(
 
     for batch in loader:
         images = batch["image"].to(device)
-        targets = batch["target_heatmap"].to(device)
+        targets = batch.get("target_heatmap", batch.get("point_heatmap")).to(device)
         gt_raw = batch["gt_points"]
         gt_points = [g.numpy() for g in gt_raw] if isinstance(gt_raw, list) else gt_raw.numpy()
         sample_ids = batch["sample_id"]

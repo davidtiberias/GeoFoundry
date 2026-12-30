@@ -205,6 +205,8 @@ def summarize_multi_point_metrics(records: List[Dict[str, Any]]) -> Dict[str, fl
     recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 0.0
 
     valid_errors = [r["localization_error"] for r in records if r["localization_error"] is not None]
+    has_gt = (total_tp + total_fn) > 0
+    default_err = 999.0 if has_gt else 0.0
     return {
         "total": total,
         "passed": passed,
@@ -213,6 +215,6 @@ def summarize_multi_point_metrics(records: List[Dict[str, Any]]) -> Dict[str, fl
         "count_accuracy": exact_counts / total,
         "precision": precision,
         "recall": recall,
-        "mean_localization_error_px": float(np.mean(valid_errors)) if valid_errors else 999.0,
-        "max_localization_error_px": float(np.max(valid_errors)) if valid_errors else 999.0,
+        "mean_localization_error_px": float(np.mean(valid_errors)) if valid_errors else default_err,
+        "max_localization_error_px": float(np.max(valid_errors)) if valid_errors else default_err,
     }

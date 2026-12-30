@@ -1,7 +1,7 @@
 """Independent checkpoint-driven GeometryPredictor for PointDetector and MultiHeadGeoDetector."""
 
 from pathlib import Path
-from typing import Any, Dict, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 from PIL import Image
@@ -12,46 +12,86 @@ from src.models.multi_head_detector import MultiHeadGeoDetector
 from src.models.point_detector import PointDetector
 
 
+def _resolve_device(device: str) -> str:
+    req = str(device).lower()
+    if req == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    if req.startswith("cuda") and not torch.cuda.is_available():
+        return "cpu"
+    return req
+
+
+def inspect_checkpoint_architecture(state: Dict[str, torch.Tensor]) -> Dict[str, Any]:
+    """Infer architecture flags and channel dimensions directly from state_dict tensors."""
+    is_multi_head = any(k.startswith("line_head.") for k in state.keys())
+    first_w = state.get("encoder.net.0.weight")
+    in_channels: Optional[int] = None
+    base_channels: Optional[int] = None
+    if first_w is not None and first_w.ndim == 4:
+        base_channels = int(first_w.shape[0])
+        in_channels = int(first_w.shape[1])
+    return {
+        "is_multi_head": is_multi_head,
+        "in_channels": in_channels,
+        "base_channels": base_channels,
+    }
+
+
 class GeometryPredictor:
     """Runs preprocessing, model inference, and postprocessing without modifying weights."""
 
     def __init__(
         self,
         checkpoint_path: Union[str, Path],
-        device: str = "cpu",
-        in_channels: int = 1,
-        base_channels: int = 16,
+        device: str = "auto",
+        in_channels: Optional[int] = None,
+        base_channels: Optional[int] = None,
         input_size: int = 128,
         confidence_threshold: float = 0.3,
-        multi_point: bool = False,
+        line_threshold: float = 0.5,
+        multi_point: Optional[bool] = None,
         min_peak_distance: int = 5,
+        max_peaks: int = 50,
     ) -> None:
-        self.device = device
-        self.in_channels = int(in_channels)
-        self.input_size = input_size
-        self.confidence_threshold = confidence_threshold
-        self.multi_point = multi_point
-        self.min_peak_distance = min_peak_distance
+        ckpt_path = Path(checkpoint_path)
+        if not ckpt_path.exists():
+            raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
 
-        ckpt = torch.load(Path(checkpoint_path), map_location=device, weights_only=False)
+        self.device = _resolve_device(device)
+        self.input_size = int(input_size)
+        self.confidence_threshold = float(confidence_threshold)
+        self.line_threshold = float(line_threshold)
+        self.min_peak_distance = int(min_peak_distance)
+        self.max_peaks = int(max_peaks)
+
+        ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
         state = ckpt.get("model_state_dict", ckpt)
-        self.is_multi_head = any(k.startswith("line_head.") for k in state.keys())
+        arch = inspect_checkpoint_architecture(state)
+
+        self.is_multi_head = bool(arch["is_multi_head"])
+        self.in_channels = int(arch["in_channels"] if arch["in_channels"] is not None else (in_channels or 1))
+        self.base_channels = int(arch["base_channels"] if arch["base_channels"] is not None else (base_channels or 16))
+        self.multi_point = self.is_multi_head if multi_point is None else bool(multi_point)
 
         if self.is_multi_head:
             self.model: torch.nn.Module = MultiHeadGeoDetector(
-                in_channels=self.in_channels, base_channels=base_channels
+                in_channels=self.in_channels, base_channels=self.base_channels
             )
         else:
-            self.model = PointDetector(in_channels=self.in_channels, base_channels=base_channels)
+            self.model = PointDetector(in_channels=self.in_channels, base_channels=self.base_channels)
 
         self.model.load_state_dict(state)
-        self.model.to(device)
+        self.model.to(self.device)
         self.model.eval()
 
     def preprocess(self, image: Union[str, Path, Image.Image]) -> torch.Tensor:
         """Convert PIL Image or path into normalized inverted tensor (1, C, H, W)."""
         mode = "RGB" if self.in_channels == 3 else "L"
-        img = Image.open(image).convert(mode) if isinstance(image, (str, Path)) else image.convert(mode)
+        if isinstance(image, (str, Path)):
+            with Image.open(image) as opened:
+                img = opened.convert(mode)
+        else:
+            img = image.convert(mode)
 
         if img.size != (self.input_size, self.input_size):
             resample = getattr(Image, "Resampling", Image).LANCZOS
@@ -76,18 +116,33 @@ class GeometryPredictor:
             res = self.postprocess(heatmap)
             res["line_mask"] = line_mask
             res["endpoint_heatmap"] = endpoint_hm
+            res["line_active_pixels"] = int((line_mask >= self.line_threshold).sum())
+            ep_peaks = extract_multi_peaks(
+                endpoint_hm,
+                threshold=self.confidence_threshold,
+                min_distance=self.min_peak_distance,
+                max_peaks=self.max_peaks,
+            )
+            res["endpoints"] = [
+                {"id": idx, "x": round(x, 3), "y": round(y, 3), "confidence": round(conf, 4)}
+                for idx, (x, y, conf) in enumerate(ep_peaks)
+            ]
+            res["architecture"] = "multi_head"
             return res
 
         heatmap = self.model(tensor).squeeze(0).squeeze(0).cpu().numpy()
-        return self.postprocess(heatmap)
+        res = self.postprocess(heatmap)
+        res["architecture"] = "point_only"
+        return res
 
     def postprocess(self, heatmap: np.ndarray) -> Dict[str, Any]:
         """Extract predicted coordinates and confidence in unified prediction schema."""
         if self.multi_point:
-            peaks = extract_multi_peaks(
+            peaks: List[Tuple[float, float, float]] = extract_multi_peaks(
                 heatmap,
                 threshold=self.confidence_threshold,
                 min_distance=self.min_peak_distance,
+                max_peaks=self.max_peaks,
             )
             points = [
                 {"id": idx, "x": round(x, 3), "y": round(y, 3), "confidence": round(conf, 4)}

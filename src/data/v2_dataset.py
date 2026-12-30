@@ -9,6 +9,7 @@ from PIL import Image
 import torch
 from torch.utils.data import Dataset
 
+from src.data.feed_randomization import apply_randomized_feed
 from src.data.v2_generator import load_annotation_unified
 from src.geometry.line import (
     LineSegment2D,
@@ -28,12 +29,14 @@ class GeoV2Dataset(Dataset):
         point_sigma: float = 2.5,
         line_sigma: float = 1.5,
         endpoint_sigma: float = 2.0,
+        randomize_feed: bool = False,
     ) -> None:
         self.split_dir = Path(split_dir)
         self.in_channels = int(in_channels)
         self.point_sigma = float(point_sigma)
         self.line_sigma = float(line_sigma)
         self.endpoint_sigma = float(endpoint_sigma)
+        self.randomize_feed = bool(randomize_feed)
 
         manifest_path = self.split_dir / "manifest.json"
         if not manifest_path.exists():
@@ -63,32 +66,31 @@ class GeoV2Dataset(Dataset):
         h = int(ann["image"]["height"])
         geom = ann["geometry"]
 
-        pts = [
-            Point2D(x=float(p["x"]), y=float(p["y"]), id=i)
-            for i, p in enumerate(geom.get("points", []))
+        raw_pts = [
+            [float(p["x"]), float(p["y"])]
+            for p in geom.get("points", [])
             if p.get("kind", "explicit") == "explicit"
         ]
-        lines = [
-            LineSegment2D(
-                x1=float(l["x1"]),
-                y1=float(l["y1"]),
-                x2=float(l["x2"]),
-                y2=float(l["y2"]),
-                id=str(l["id"]),
-            )
+        raw_lines = [
+            [float(l["x1"]), float(l["y1"]), float(l["x2"]), float(l["y2"])]
             for l in geom.get("lines", [])
+        ]
+
+        gt_pts = torch.tensor(raw_pts, dtype=torch.float32) if raw_pts else torch.zeros((0, 2), dtype=torch.float32)
+        gt_lines = torch.tensor(raw_lines, dtype=torch.float32) if raw_lines else torch.zeros((0, 4), dtype=torch.float32)
+
+        if self.randomize_feed:
+            img_tensor, gt_pts, gt_lines = apply_randomized_feed(img_tensor, gt_pts, gt_lines)
+
+        pts = [Point2D(x=float(row[0]), y=float(row[1]), id=i) for i, row in enumerate(gt_pts.tolist())]
+        lines = [
+            LineSegment2D(x1=float(r[0]), y1=float(r[1]), x2=float(r[2]), y2=float(r[3]), id=f"l{i:03d}")
+            for i, r in enumerate(gt_lines.tolist())
         ]
 
         point_hm = generate_gaussian_heatmap(pts, width=w, height=h, sigma=self.point_sigma)
         line_mask = generate_line_mask_heatmap(lines, width=w, height=h, sigma=self.line_sigma)
         endpoint_hm = generate_endpoint_heatmap(lines, width=w, height=h, sigma=self.endpoint_sigma)
-
-        gt_pts = torch.tensor([[p.x, p.y] for p in pts], dtype=torch.float32) if pts else torch.zeros((0, 2), dtype=torch.float32)
-        gt_lines = (
-            torch.tensor([[l.x1, l.y1, l.x2, l.y2] for l in lines], dtype=torch.float32)
-            if lines
-            else torch.zeros((0, 4), dtype=torch.float32)
-        )
 
         return {
             "sample_id": entry["sample_id"],

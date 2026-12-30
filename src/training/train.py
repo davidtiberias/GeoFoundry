@@ -11,6 +11,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from src.data.dataset import GeoPointDataset, collate_geopoint_batch
+from src.data.packed_dataset import PACKED_FILENAME, PackedGeoV2Dataset
 from src.models.point_detector import PointDetector
 from src.training.checkpoint import (
     load_training_checkpoint,
@@ -92,9 +93,23 @@ def normalize_training_config(config: Dict[str, Any]) -> Dict[str, Any]:
     channels = int(res.get("channels", 3))
     geom = config.get("geometry", {})
     pts_cfg = geom.get("points", {})
+    pts_enabled = bool(pts_cfg.get("enabled", False))
     count_cfg = pts_cfg.get("count", {"min": 1, "max": 1})
     max_pts = int(count_cfg["max"]) if isinstance(count_cfg, dict) else int(count_cfg)
-    geom_type = "point_collection" if max_pts > 1 else "point"
+
+    lines_cfg = geom.get("lines", {})
+    lines_enabled = bool(lines_cfg.get("enabled", False))
+    l_count_cfg = lines_cfg.get("count", {"min": 1, "max": 1})
+    max_lines = int(l_count_cfg["max"]) if isinstance(l_count_cfg, dict) else int(l_count_cfg)
+
+    if pts_enabled and lines_enabled:
+        geom_type = "mixed_primitives"
+    elif lines_enabled:
+        geom_type = "line_collection" if max_lines > 1 else "line"
+    elif pts_enabled:
+        geom_type = "point_collection" if max_pts > 1 else "point"
+    else:
+        geom_type = "point"
     seed_base = int(config.get("splits", {}).get("training", {}).get("seed_base", 12345))
 
     return {
@@ -194,8 +209,23 @@ def train_stage_01(
     is_multi = str(ds_cfg.get("geometry", {}).get("type", "point")) == "point_collection"
     min_peak_dist = int(eval_cfg.get("min_peak_distance", 5))
 
-    train_ds = GeoPointDataset(root_dir / "training", heatmap_sigma=sigma, in_channels=in_channels)
-    val_ds = GeoPointDataset(root_dir / "validation", heatmap_sigma=sigma, in_channels=in_channels)
+    use_packed = bool(train_cfg.get("use_packed", True))
+    randomize_feed = bool(train_cfg.get("randomize_feed", False))
+
+    train_packed = root_dir / "training" / PACKED_FILENAME
+    val_packed = root_dir / "validation" / PACKED_FILENAME
+    if use_packed and train_packed.exists():
+        train_ds = PackedGeoV2Dataset(
+            train_packed, in_channels=in_channels, point_sigma=sigma, randomize_feed=randomize_feed
+        )
+    else:
+        train_ds = GeoPointDataset(root_dir / "training", heatmap_sigma=sigma, in_channels=in_channels)
+    if use_packed and val_packed.exists():
+        val_ds = PackedGeoV2Dataset(
+            val_packed, in_channels=in_channels, point_sigma=sigma, randomize_feed=False
+        )
+    else:
+        val_ds = GeoPointDataset(root_dir / "validation", heatmap_sigma=sigma, in_channels=in_channels)
 
     batch_size = int(train_cfg["batch_size"])
     num_workers = int(train_cfg.get("num_workers", 0))
@@ -219,7 +249,12 @@ def train_stage_01(
         in_channels=in_channels,
         base_channels=int(model_cfg.get("base_channels", 16)),
     ).to(device)
-    logger.info("Using device: %s", device)
+    logger.info(
+        "Using device: %s | packed=%s randomize=%s",
+        device,
+        isinstance(train_ds, PackedGeoV2Dataset),
+        randomize_feed,
+    )
 
     criterion = HeatmapMSELoss()
     optimizer = torch.optim.Adam(
@@ -379,7 +414,7 @@ def train_stage_01(
                         break
 
                     images = batch["image"].to(device)
-                    targets = batch["target_heatmap"].to(device)
+                    targets = batch.get("target_heatmap", batch.get("point_heatmap")).to(device)
 
                     optimizer.zero_grad()
                     preds = model(images)
@@ -491,28 +526,4 @@ def train_stage_01(
 
     leaderboard_path = ckpt_dir / "best_checkpoints.json"
     best_list = []
-    if leaderboard_path.exists():
-        try:
-            with leaderboard_path.open("r", encoding="utf-8") as f:
-                best_list = json.load(f).get("best_checkpoints", [])
-        except (OSError, json.JSONDecodeError):
-            best_list = []
-
-    report = {
-        "experiment_id": exp_cfg["id"],
-        "stage": exp_cfg["stage"],
-        "hypothesis": exp_cfg.get("hypothesis", ""),
-        "status": "stopped" if stop_requested else "completed",
-        "best_val_localization_error_px": best_val_err,
-        "keep_best_k": keep_best_k,
-        "best_checkpoints": best_list,
-        "final_epoch": history[-1] if history else {},
-    }
-    _write_json_atomic(exp_dir / "report.json", report)
-
-    for handler in list(logger.handlers):
-        if hasattr(handler, "close"):
-            handler.close()
-        logger.removeHandler(handler)
-
-    return report
+    if leade
