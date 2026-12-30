@@ -141,4 +141,4 @@ The test suite covers:
 
 ## License
 
-*Add a `LICENSE` file and declare the selected license here.*
+This project is licensed under the [MIT License](LICENSE).
