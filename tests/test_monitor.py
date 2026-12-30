@@ -46,7 +46,13 @@ def test_system_stats_returns_strings():
     assert "compute" in stats and isinstance(stats["compute"], str)
 
 
-def test_native_monitor_window_builds_and_refreshes():
+def test_native_monitor_window_builds_and_refreshes(tmp_path: Path):
+    import numpy as np
+    from PIL import ImageDraw
+    import torch
+    from src.models.multi_head_detector import MultiHeadGeoDetector
+    from src.training.checkpoint import save_checkpoint
+
     root = tk.Tk()
     root.withdraw()
     try:
@@ -64,6 +70,43 @@ def test_native_monitor_window_builds_and_refreshes():
         app.ds_aug_preview_var.set(True)
         app._toggle_aug_controls()
         assert str(app.ds_blur_entry["state"]) == "normal"
+
+        # Verify Dataset Generator tab controls and override builder
+        gen = app.generator_tab
+        gen.config_id_var.set("D05")
+        gen.load_config_defaults()
+        gen.deg_enabled_var.set(True)
+        gen._toggle_deg_controls()
+        assert str(gen._deg_entries[0]["state"]) == "normal"
+        gen.blur_sigma_var.set("0.8")
+        gen.color_mode_var.set("rgb")
+        override = gen._build_override_config()
+        assert override["degradation"]["enabled"] is True
+        assert override["degradation"]["blur_sigma"] == 0.8
+        assert override["rendering"]["points_appearance"]["color_mode"] == "rgb"
+        gen.mode_var.set("all")
+        gen._toggle_mode_controls()
+        assert str(gen.cfg_combo["state"]) == "disabled"
+
+        # Verify Inference tab draw, undo, clear, and live prediction on MultiHeadGeoDetector
+        inf = app.inference_tab
+        draw = ImageDraw.Draw(inf.image)
+        inf._push_undo()
+        draw.ellipse([30, 30, 38, 38], fill=(0, 0, 0))
+        assert np.asarray(inf.image).min() == 0
+        inf.undo()
+        assert np.asarray(inf.image).min() == 255
+
+        ckpt = tmp_path / "mh_inf.pt"
+        mh = MultiHeadGeoDetector(in_channels=3, base_channels=4)
+        save_checkpoint(mh, torch.optim.Adam(mh.parameters(), lr=1e-3), epoch=1, metrics={}, path=ckpt)
+        app.checkpoint_path_var.set(str(ckpt))
+        inf.device_var.set("cpu")
+        inf.conf_thresh_var.set("0.0")
+        inf.run_inference()
+        assert "multi_head" in inf.summary_var.get()
+        inf.clear_canvas()
+        assert np.asarray(inf.image).min() == 255
     finally:
         root.destroy()
 

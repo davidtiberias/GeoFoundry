@@ -23,6 +23,8 @@ from src.geometry.line import LineSegment2D, generate_line_mask_heatmap
 from src.geometry.point import Point2D, match_points_one_to_one, points_within_bounds
 from src.inference.predictor import GeometryPredictor
 from src.monitor.comm import ExperimentReader, TrainingController, get_system_stats
+from src.monitor.tab_generator import DatasetGeneratorTab
+from src.monitor.tab_inference import InferenceTab
 from src.training.train import normalize_training_config
 from src.utils.config import load_config
 
@@ -380,18 +382,42 @@ class TrainingMonitorApp:
 
         self.tab_overview = ttk.Frame(self.notebook, style="App.TFrame")
         self.tab_inspector = ttk.Frame(self.notebook, style="App.TFrame")
+        self.tab_inference = ttk.Frame(self.notebook, style="App.TFrame")
         self.tab_dataset = ttk.Frame(self.notebook, style="App.TFrame")
+        self.tab_generator = ttk.Frame(self.notebook, style="App.TFrame")
         self.tab_settings = ttk.Frame(self.notebook, style="App.TFrame")
 
         self.notebook.add(self.tab_overview, text="  Overview & Live Graphs  ")
         self.notebook.add(self.tab_inspector, text="  Visual Prediction Inspector  ")
+        self.notebook.add(self.tab_inference, text="  Inference (Draw / Upload)  ")
         self.notebook.add(self.tab_dataset, text="  Dataset Inspector  ")
+        self.notebook.add(self.tab_generator, text="  Dataset Generator  ")
         self.notebook.add(self.tab_settings, text="  Training Settings  ")
 
         self._build_overview_tab()
         self._build_inspector_tab()
+        self.inference_tab = InferenceTab(
+            parent=self.tab_inference,
+            project_root=self.project_root,
+            checkpoint_path_var=self.checkpoint_path_var,
+            ckpt_display_var=self.ckpt_display_var,
+            make_card=self._make_card,
+            on_load_checkpoint=self._on_load_checkpoint,
+            attach_tooltip=lambda w, fn: _Tooltip(w, fn),
+        )
         self._build_dataset_tab()
+        self.generator_tab = DatasetGeneratorTab(
+            parent=self.tab_generator,
+            root=self.root,
+            project_root=self.project_root,
+            make_card=self._make_card,
+            on_dataset_ready=self._on_dataset_generated,
+        )
         self._build_settings_tab()
+
+    def _on_dataset_generated(self) -> None:
+        self._reload_dataset_split()
+        self._reload_inspector_samples()
 
     def _build_top_bar(self) -> None:
         card = self._make_card(self.root, padding=10)
