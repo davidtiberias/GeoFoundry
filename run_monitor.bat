@@ -19,15 +19,17 @@ echo  [1] Open Training Monitor (GUI)      [default]
 echo  [2] Generate v2 Dataset (D01-D10 single)
 echo  [3] Generate v2 Dataset (ALL D01-D10)
 echo  [4] Run Training Pipeline (tests + train + eval)
+echo  [P] Pack v2 Datasets (create fast packed.pt)
 echo  [R] Resume Interrupted D02 Training
 echo ==================================================
-set /p CHOICE="Select option [1/2/3/4/R] (default 1): "
+set /p CHOICE="Select option [1/2/3/4/P/R] (default 1): "
 if "%CHOICE%"=="" set "CHOICE=1"
 
 if "%CHOICE%"=="1" goto :open_monitor
 if "%CHOICE%"=="2" goto :gen_single
 if "%CHOICE%"=="3" goto :gen_all
 if "%CHOICE%"=="4" goto :run_pipeline
+if /i "%CHOICE%"=="P" goto :pack_v2
 if /i "%CHOICE%"=="R" goto :resume_d02
 echo [ERROR] Invalid choice: %CHOICE%
 pause
@@ -107,6 +109,16 @@ echo.
 echo [3/3] Evaluating on unseen testing split...
 "%PYTHON%" scripts\evaluate.py --config "%CFG%" --experiment "%EXP_DIR%" --split testing
 if errorlevel 1 goto :failed
+goto :ask_open_mon
+
+:pack_v2
+echo.
+echo Packing all generated v2 splits into packed.pt for faster loading...
+"%PYTHON%" scripts\pack_dataset.py --all
+if errorlevel 1 goto :failed
+echo.
+echo Packing complete! Training will auto-detect packed.pt.
+set "CFG=configs\v2\ALL.yaml"
 goto :ask_open_mon
 
 :resume_d02

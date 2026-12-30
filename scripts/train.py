@@ -28,6 +28,9 @@ def main() -> None:
     parser.add_argument("--tolerance-px", type=float, default=None, help="Override evaluation tolerance in pixels")
     parser.add_argument("--min-peak-distance", type=int, default=None, help="Override NMS min peak distance")
     parser.add_argument("--deterministic", type=str, default=None, choices=["true", "false"], help="Override determinism")
+    parser.add_argument("--randomize-feed", type=str, default=None, choices=["true", "false"], help="Random flips/rot90/photometric feed")
+    parser.add_argument("--use-packed", type=str, default=None, choices=["true", "false"], help="Use packed.pt when present")
+    parser.add_argument("--balanced-sampling", type=str, default=None, choices=["true", "false"], help="Balance sampling across multi-dataset roots")
     parser.add_argument(
         "--resume",
         action="store_true",
@@ -77,6 +80,12 @@ def main() -> None:
         config["evaluation"]["min_peak_distance"] = int(args.min_peak_distance)
     if args.deterministic is not None:
         config["training"]["deterministic"] = args.deterministic == "true"
+    if args.randomize_feed is not None:
+        config["training"]["randomize_feed"] = args.randomize_feed == "true"
+    if args.use_packed is not None:
+        config["training"]["use_packed"] = args.use_packed == "true"
+    if args.balanced_sampling is not None:
+        config["training"]["balanced_sampling"] = args.balanced_sampling == "true"
 
     resume_path = None
     if args.resume_from:

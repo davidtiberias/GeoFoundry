@@ -526,4 +526,28 @@ def train_stage_01(
 
     leaderboard_path = ckpt_dir / "best_checkpoints.json"
     best_list = []
-    if leade
+    if leaderboard_path.exists():
+        try:
+            with leaderboard_path.open("r", encoding="utf-8") as f:
+                best_list = json.load(f).get("best_checkpoints", [])
+        except (OSError, json.JSONDecodeError):
+            best_list = []
+
+    report = {
+        "experiment_id": exp_cfg["id"],
+        "stage": exp_cfg["stage"],
+        "hypothesis": exp_cfg.get("hypothesis", ""),
+        "status": "stopped" if stop_requested else "completed",
+        "best_val_localization_error_px": best_val_err,
+        "keep_best_k": keep_best_k,
+        "best_checkpoints": best_list,
+        "final_epoch": history[-1] if history else {},
+    }
+    _write_json_atomic(exp_dir / "report.json", report)
+
+    for handler in list(logger.handlers):
+        if hasattr(handler, "close"):
+            handler.close()
+        logger.removeHandler(handler)
+
+    return report

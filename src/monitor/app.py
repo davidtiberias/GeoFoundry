@@ -87,6 +87,9 @@ class TrainingMonitorApp:
         self.tolerance_px_var = tk.StringVar()
         self.min_peak_dist_var = tk.StringVar()
         self.deterministic_var = tk.BooleanVar(value=True)
+        self.randomize_feed_var = tk.BooleanVar(value=False)
+        self.use_packed_var = tk.BooleanVar(value=True)
+        self.balanced_sampling_var = tk.BooleanVar(value=True)
         self._sync_settings_from_config()
 
         self.reader = ExperimentReader(Path(self.exp_dir_var.get()))
@@ -326,8 +329,23 @@ class TrainingMonitorApp:
             ttk.Entry(train_box, textvariable=var, width=15).grid(row=idx, column=1, sticky=tk.W, padx=8, pady=4)
 
         ttk.Checkbutton(train_box, text="Deterministic Algorithms", variable=self.deterministic_var).grid(
-            row=len(t_fields) + 1, column=0, columnspan=2, sticky=tk.W, pady=6
+            row=len(t_fields) + 1, column=0, columnspan=2, sticky=tk.W, pady=4
         )
+        ttk.Checkbutton(
+            train_box,
+            text="Randomize Feed (flips / rot90 / ink & noise jitter)",
+            variable=self.randomize_feed_var,
+        ).grid(row=len(t_fields) + 2, column=0, columnspan=2, sticky=tk.W, pady=2)
+        ttk.Checkbutton(
+            train_box,
+            text="Use Packed Dataset (packed.pt) when available",
+            variable=self.use_packed_var,
+        ).grid(row=len(t_fields) + 3, column=0, columnspan=2, sticky=tk.W, pady=2)
+        ttk.Checkbutton(
+            train_box,
+            text="Balanced Multi-Dataset Sampling (for ALL.yaml)",
+            variable=self.balanced_sampling_var,
+        ).grid(row=len(t_fields) + 4, column=0, columnspan=2, sticky=tk.W, pady=2)
 
         model_box = ttk.LabelFrame(container, text="Model & Evaluation", padding=10)
         model_box.grid(row=0, column=1, sticky=tk.NSEW, pady=4)
@@ -370,6 +388,9 @@ class TrainingMonitorApp:
         self.tolerance_px_var.set(str(ev.get("tolerance_px", 2.0)))
         self.min_peak_dist_var.set(str(ev.get("min_peak_distance", 5)))
         self.deterministic_var.set(bool(tr.get("deterministic", True)))
+        self.randomize_feed_var.set(bool(tr.get("randomize_feed", False)))
+        self.use_packed_var.set(bool(tr.get("use_packed", True)))
+        self.balanced_sampling_var.set(bool(tr.get("balanced_sampling", True)))
 
     def _collect_training_cli_args(self) -> List[str]:
         args: List[str] = ["--device", self.device_var.get().strip() or "auto"]
@@ -398,6 +419,9 @@ class TrainingMonitorApp:
                 "--tolerance-px", str(tol),
                 "--min-peak-distance", str(min_pk),
                 "--deterministic", "true" if self.deterministic_var.get() else "false",
+                "--randomize-feed", "true" if self.randomize_feed_var.get() else "false",
+                "--use-packed", "true" if self.use_packed_var.get() else "false",
+                "--balanced-sampling", "true" if self.balanced_sampling_var.get() else "false",
             ]
         )
         return args
@@ -460,7 +484,11 @@ class TrainingMonitorApp:
         self.config = normalize_training_config(load_config(cfg_path))
         ds_roots = self.config.get("dataset", {}).get("dataset_roots")
         if ds_roots:
-            found_any = any((self.project_root / r / "training" / "manifest.json").exists() for r in ds_roots)
+            found_any = any(
+                (self.project_root / r / "training" / "manifest.json").exists()
+                or (self.project_root / r / "training" / "packed.pt").exists()
+                for r in ds_roots
+            )
             if not found_any:
                 messagebox.showerror(
                     "Dataset Not Found",
@@ -469,7 +497,10 @@ class TrainingMonitorApp:
                 return
         else:
             ds_root = self._get_dataset_root()
-            if not (ds_root / "training" / "manifest.json").exists():
+            if (
+                not (ds_root / "training" / "manifest.json").exists()
+                and not (ds_root / "training" / "packed.pt").exists()
+            ):
                 messagebox.showerror(
                     "Dataset Not Found",
                     f"Training dataset missing at:\n{ds_root / 'training'}\n\nRun generate_dataset in run_monitor.bat first.",
