@@ -180,6 +180,38 @@ def resolve_device(requested: str = "auto") -> str:
     return req
 
 
+def _load_point_weights_flexible(
+    model: PointDetector,
+    ckpt_path: Path,
+    device: str,
+) -> Dict[str, Any]:
+    """Load compatible weights from either PointDetector or MultiHeadGeoDetector."""
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    src_state = ckpt.get("model_state_dict", ckpt)
+    dst_state = model.state_dict()
+    loaded = {}
+
+    for k, v in src_state.items():
+        if k in dst_state and dst_state[k].shape == v.shape:
+            loaded[k] = v
+        elif k.startswith("point_head."):
+            mapped = "head." + k[len("point_head."):]
+            if mapped in dst_state and dst_state[mapped].shape == v.shape:
+                loaded[mapped] = v
+
+    if not loaded:
+        raise RuntimeError(f"No compatible tensors found in {ckpt_path} for PointDetector")
+
+    dst_state.update(loaded)
+    model.load_state_dict(dst_state)
+    return {
+        "source_epoch": ckpt.get("epoch", "?"),
+        "loaded_tensors": len(loaded),
+        "total_tensors": len(dst_state),
+        "from_multi_head": any(k.startswith("line_head.") for k in src_state.keys()),
+    }
+
+
 def train_stage_01(
     config: Dict[str, Any],
     resume_from: Optional[Path] = None,
@@ -285,11 +317,15 @@ def train_stage_01(
     if init_from is not None and resume_from is None:
         init_path = Path(init_from)
         if init_path.exists():
-            init_ckpt = load_training_checkpoint(init_path, model=model, optimizer=None, device=device)
+            info = _load_point_weights_flexible(model, init_path, device=device)
+            src_note = " (mapped point_head->head, skipped line_head)" if info["from_multi_head"] else ""
             logger.info(
-                "Initialized model weights from %s (source epoch %s); starting fresh optimizer at epoch 1.",
+                "Initialized %d/%d tensors from %s (source epoch %s)%s; starting fresh optimizer at epoch 1.",
+                info["loaded_tensors"],
+                info["total_tensors"],
                 init_path,
-                init_ckpt.get("epoch", "?"),
+                info["source_epoch"],
+                src_note,
             )
         else:
             logger.warning("Init checkpoint %s not found; training from scratch.", init_path)

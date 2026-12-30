@@ -70,10 +70,16 @@ class GeoPointDataset(Dataset):
 
 
 def collate_geopoint_batch(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Collate variable-length gt_points alongside fixed-size image/heatmap tensors."""
+    """Collate variable-length gt_points alongside fixed-size image/heatmap tensors.
+
+    Accepts either ``target_heatmap`` (GeoPointDataset) or ``point_heatmap`` (PackedGeoV2Dataset).
+    """
     return {
         "sample_id": [item["sample_id"] for item in batch],
         "image": torch.stack([item["image"] for item in batch], dim=0),
-        "target_heatmap": torch.stack([item["target_heatmap"] for item in batch], dim=0),
+        "target_heatmap": torch.stack(
+            [item["target_heatmap"] if "target_heatmap" in item else item["point_heatmap"] for item in batch],
+            dim=0,
+        ),
         "gt_points": [item["gt_points"] for item in batch],
     }
